@@ -8,6 +8,21 @@ namespace ps2_iso9660
 
 namespace ps2_syscalls
 {
+    // TRIAGE5: on Switch a guest fioClose flushes but never closes
+    // the host FILE (EE-thread stdio close hazard, TRIAGE4); the FILE
+    // is deliberately leaked.
+#if defined(__SWITCH__)
+    static int atv2FioCloseFile(FILE *file)
+    {
+        return file ? std::fflush(file) : 0;
+    }
+#else
+    static int atv2FioCloseFile(FILE *file)
+    {
+        return file ? ::fclose(file) : 0;
+    }
+#endif
+
     static int allocatePs2Fd(FILE *file)
     {
         if (!file)
@@ -124,7 +139,7 @@ namespace ps2_syscalls
         if (ps2Fd < 0)
         {
             std::cerr << "fioOpen error: Failed to allocate PS2 file descriptor" << std::endl;
-            ::fclose(fp);
+            atv2FioCloseFile(fp);
             setReturnS32(ctx, -1); // e.g., -EMFILE
             return;
         }
@@ -145,7 +160,7 @@ namespace ps2_syscalls
             return;
         }
 
-        int ret = ::fclose(fp);
+        int ret = atv2FioCloseFile(fp);
         releasePs2Fd(ps2Fd);
 
         {

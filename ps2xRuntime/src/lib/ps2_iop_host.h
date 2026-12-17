@@ -94,7 +94,15 @@ private:
     uint64_t m_nextToken = 1;
     struct HostFile
     {
+#if defined(__SWITCH__)
+        // TRIAGE8: no stdio stream on Switch. The service is
+        // read-only ("rb" opens only); reads are positional raw-FS
+        // reads (atv2hostfile::readRange) against the stored path,
+        // which keeps its own process-lifetime FsFile per path.
+        std::string path;
+#else
         std::FILE *stream = nullptr;
+#endif
         uint64_t size = 0u;
     };
     mutable std::mutex m_hostFileMutex;

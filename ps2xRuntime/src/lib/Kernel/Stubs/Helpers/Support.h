@@ -1,3 +1,12 @@
+#if defined(__SWITCH__)
+#include "../../../../../switch/atv2_diag.h"
+#include "../../../../../switch/atv2_hostfile.h"
+#include <functional>
+#include <map>
+#include <mutex>
+#include <utility>
+#include <vector>
+#endif
 #include <algorithm>
 #include <cctype>
 
@@ -203,10 +212,26 @@ namespace
 
         if (!g_cdImageSizeValid || g_cdImageSizePath != imagePath)
         {
+#if defined(__SWITCH__)
+            // TRIAGE9: std::filesystem::file_size here was the deko7
+            // arm's death -- file_size -> stat -> _stat_r, faulting
+            // at the devoptab stat_r field (+0x40) on the EE thread
+            // at the game's first sceCdRead (TRIAGE9-REPORT.md).
+            // Path-based filesystem ops dispatch through the same
+            // device table as FILE ops; TRIAGE7's "path-based stat
+            // is name-table dispatch, not a handle op" reasoning is
+            // REFUTED by that arm. The size comes from the raw FS
+            // service on Switch.
+            uint64_t sizeBytes = 0;
+            g_cdImageSizeValid = atv2hostfile::fileSize(imagePath.string(), sizeBytes);
+            g_cdImageSizeBytes = sizeBytes;
+            g_cdImageSizePath = imagePath;
+#else
             std::error_code ec;
             g_cdImageSizeBytes = static_cast<uint64_t>(std::filesystem::file_size(imagePath, ec));
             g_cdImageSizePath = imagePath;
             g_cdImageSizeValid = !ec;
+#endif
         }
         if (!g_cdImageSizeValid)
         {
@@ -243,6 +268,58 @@ namespace
                                     const std::filesystem::path &relative,
                                     std::filesystem::path &resolvedOut)
     {
+#if defined(__SWITCH__)
+        // TRIAGE9: the desktop body below probes with
+        // std::filesystem::exists / directory_iterator /
+        // is_regular_file -- all stat-family dispatches through
+        // newlib's device table (the deko7 class, +0x40). On
+        // Switch the same walk runs on the raw FS service
+        // (atv2hostfile::entryType / listDirectory): per component,
+        // a direct entry-type probe, else a one-level directory
+        // listing matched case-insensitively; the result must be
+        // a regular file, exactly as the desktop tail requires.
+        std::string current = root.string();
+        for (const auto &component : relative)
+        {
+            const std::string comp = component.string();
+            if (comp.empty() || comp == ".")
+            {
+                continue;
+            }
+            const std::string direct = current + "/" + comp;
+            if (atv2hostfile::entryType(direct) != 0)
+            {
+                current = direct;
+                continue;
+            }
+            std::vector<std::pair<std::string, bool>> entries;
+            if (!atv2hostfile::listDirectory(current, entries))
+            {
+                return false;
+            }
+            bool matched = false;
+            const std::string needle = toLowerAscii(comp);
+            for (const auto &entry : entries)
+            {
+                if (toLowerAscii(entry.first) == needle)
+                {
+                    current = current + "/" + entry.first;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched)
+            {
+                return false;
+            }
+        }
+        if (atv2hostfile::entryType(current) == 1)
+        {
+            resolvedOut = std::filesystem::path(current);
+            return true;
+        }
+        return false;
+#else
         std::filesystem::path current = root;
         for (const auto &component : relative)
         {
@@ -286,6 +363,7 @@ namespace
             return true;
         }
         return false;
+#endif
     }
 
     void ensureCdLeafIndex(const std::filesystem::path &root)
@@ -300,6 +378,53 @@ namespace
         g_cdLeafIndexRoot = root;
         g_cdLeafIndexBuilt = true;
 
+#if defined(__SWITCH__)
+        // TRIAGE9: the recursive std::filesystem walk below is a
+        // chain of stat-family dispatches (exists, iterator
+        // status, is_regular_file) -- the deko7 class. On Switch
+        // the leaf index is built with the FS service's directory
+        // IPC instead; the index contents (leaf -> path, loose
+        // key -> path) are identical.
+        const std::string rootStr = root.string();
+        if (atv2hostfile::entryType(rootStr) == 0)
+        {
+            return;
+        }
+        std::function<void(const std::string &)> walk = [&](const std::string &dir)
+        {
+            std::vector<std::pair<std::string, bool>> entries;
+            if (!atv2hostfile::listDirectory(dir, entries))
+            {
+                return;
+            }
+            for (const auto &entry : entries)
+            {
+                const std::string child = dir + "/" + entry.first;
+                if (entry.second)
+                {
+                    walk(child);
+                    continue;
+                }
+                const std::string leaf = toLowerAscii(entry.first);
+                g_cdLeafIndex.emplace(leaf, std::filesystem::path(child));
+                std::string rel = child.substr(rootStr.size());
+                if (!rel.empty() && rel.front() == '/')
+                {
+                    rel.erase(rel.begin());
+                }
+                if (!rel.empty())
+                {
+                    const std::string looseKey = cdLoosePathKeyFromRelative(std::filesystem::path(rel));
+                    if (!looseKey.empty())
+                    {
+                        g_cdLoosePathIndex.emplace(looseKey, std::filesystem::path(child));
+                    }
+                }
+            }
+        };
+        walk(rootStr);
+        return;
+#else
         std::error_code ec;
         if (!std::filesystem::exists(root, ec) || ec)
         {
@@ -332,6 +457,7 @@ namespace
                 }
             }
         }
+#endif
     }
 
     bool registerCdFile(const std::string &ps2Path, CdFileEntry &entryOut)
@@ -354,7 +480,14 @@ namespace
         const std::filesystem::path root = getCdRootPath();
         std::filesystem::path path = cdHostPath(ps2Path);
         std::error_code ec;
+#if defined(__SWITCH__)
+        // TRIAGE9: exists / is_regular_file are stat-family
+        // dispatches (the deko7 class); the probe is the FS
+        // service's entry type on Switch (1 = regular file).
+        if (atv2hostfile::entryType(path.string()) != 1)
+#else
         if (!std::filesystem::exists(path, ec) || ec || !std::filesystem::is_regular_file(path, ec))
+#endif
         {
             const std::filesystem::path relative(normalizeCdPathNoPrefix(ps2Path));
             std::filesystem::path resolvedCasePath;
@@ -407,12 +540,24 @@ namespace
             }
         }
 
+#if defined(__SWITCH__)
+        // TRIAGE9: file_size -> _stat_r is the dispatch that
+        // killed deko7 in tryGetCdImageTotalSectors; the same
+        // dispatch sat here (sceCdSearchFile path).
+        uint64_t sizeBytes = 0;
+        if (!atv2hostfile::fileSize(path.string(), sizeBytes))
+        {
+            g_lastCdError = -1;
+            return false;
+        }
+#else
         const uint64_t sizeBytes = std::filesystem::file_size(path, ec);
         if (ec)
         {
             g_lastCdError = -1;
             return false;
         }
+#endif
 
         CdFileEntry entry;
         entry.hostPath = path;
@@ -441,6 +586,51 @@ namespace
         }
 
         std::memset(dst, 0, byteCount);
+#if defined(__SWITCH__)
+        // TRIAGE5 replaced the per-read std::ifstream with a persistent
+        // never-closed stream; TRIAGE7 removes the stream entirely. The
+        // class now covers close (+0x18), write (+0x20) and lseek
+        // (+0x30) devoptab dispatches, and the dispatch that faults is
+        // not necessarily on the EE thread -- in the deko5 arm the
+        // ENTRY thread died in _lseek_r draining log markers after the
+        // EE thread's first stream traffic (TRIAGE7-REPORT.md). Reads
+        // therefore go through the raw libnx FS service
+        // (atv2_hostfile.h): positional, per-path process-lifetime
+        // FsFile, no FILE* anywhere. Semantics preserved from the
+        // original: dst was memset to zero above, so a short read
+        // leaves the tail zeroed and still reports success; only a
+        // service failure reports false.
+        static uint32_t s_hostRangeReads = 0;
+        const uint32_t readIndex = ++s_hostRangeReads;
+        const bool traceRead = (readIndex <= 10u) || (readIndex % 100u == 0u);
+        if (traceRead)
+        {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "cd: host read begin #%u off=%llu bytes=%zu",
+                          readIndex, static_cast<unsigned long long>(offsetBytes), byteCount);
+            atv2HostLog(buf);
+        }
+        const long long got = atv2hostfile::readRange(path.string(), offsetBytes, dst, byteCount);
+        if (got < 0)
+        {
+            g_lastCdError = -1;
+            return false;
+        }
+        static bool s_firstRawFsReadLogged = false;
+        if (!s_firstRawFsReadLogged)
+        {
+            s_firstRawFsReadLogged = true;
+            atv2HostLog("cd: first raw-fs read done (no stdio)");
+        }
+        if (traceRead)
+        {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "cd: host read done #%u", readIndex);
+            atv2HostLog(buf);
+        }
+        g_lastCdError = 0;
+        return true;
+#else
         std::ifstream file(path, std::ios::binary);
         if (!file.is_open())
         {
@@ -458,6 +648,7 @@ namespace
         file.read(reinterpret_cast<char *>(dst), static_cast<std::streamsize>(byteCount));
         g_lastCdError = 0;
         return true;
+#endif
     }
 
     bool readCdSectors(uint32_t lbn, uint32_t sectors, uint8_t *dst, size_t byteCount)

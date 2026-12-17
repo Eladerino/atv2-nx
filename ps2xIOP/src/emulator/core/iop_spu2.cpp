@@ -1122,7 +1122,12 @@ namespace ps2x::iop::detail
             if (FILE *file = std::fopen(path, "wb"))
             {
                 std::fwrite(source, 1u, bytes, file);
+#if defined(__SWITCH__)
+                // TRIAGE5: flush + leak, never close (stdio close hazard).
+                std::fflush(file);
+#else
                 std::fclose(file);
+#endif
             }
         }
         if ((state.admas & (1u << (core & 1))) != 0u)

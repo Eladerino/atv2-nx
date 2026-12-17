@@ -1,4 +1,9 @@
 #include "game_overrides.h"
+#if defined(__SWITCH__)
+#include "../../switch/atv2_diag.h"
+#include "../../switch/atv2_hostfile.h"
+#include "../../switch/atv2_instr.h"
+#endif
 #include "ps2_runtime.h"
 #include "runtime/ee_scheduler.h"
 #include "ps2_recompiled_functions.h"
@@ -5120,6 +5125,9 @@ namespace
             g_raceLoadStarted = feState == 5u || feState == 2u;
         g_atvRaceStarted = g_atvRaceStarted || feState == 2u;
         g_vu1DropCutPrograms = feState == 5u;
+#if defined(__SWITCH__)
+        atv2InstrNoteFeState(feState); // deko11: guest frame count + scene changes
+#endif
         static const bool s_traceFps = std::getenv("ATV_TRACE_FPS") != nullptr;
         if (s_traceFps)
         {
@@ -5794,6 +5802,20 @@ namespace
         const uint32_t height = getRegU32(ctx, 9);
         const uint64_t outBytes = static_cast<uint64_t>(width) * height * 2u;
 
+#if defined(__SWITCH__)
+        // deko11 instrument: the first 16 calls log sizes and nonzero-byte counts (no data).
+        static uint32_t s_atv2IpuLogs = 0u;
+        const bool atv2IpuRange = width != 0u && height != 0u && width <= 1024u && height <= 1024u &&
+                                  static_cast<uint64_t>(src) + size <= PS2_RAM_SIZE &&
+                                  static_cast<uint64_t>(dst) + outBytes <= PS2_RAM_SIZE;
+        const bool atv2IpuLog = s_atv2IpuLogs < 16u;
+        uint32_t atv2SrcNz = 0u, atv2DstNzBefore = 0u;
+        if (atv2IpuLog && atv2IpuRange)
+        {
+            atv2SrcNz = atv2InstrNonzeroBytes(getMemPtr(rdram, src), size);
+            atv2DstNzBefore = atv2InstrNonzeroBytes(getMemPtr(rdram, dst), static_cast<size_t>(outBytes));
+        }
+#endif
         bool ok = false;
         if (width != 0u && height != 0u && width <= 1024u && height <= 1024u &&
             static_cast<uint64_t>(src) + size <= PS2_RAM_SIZE && static_cast<uint64_t>(dst) + outBytes <= PS2_RAM_SIZE)
@@ -5805,6 +5827,21 @@ namespace
         else
             ++s_failed;
 
+#if defined(__SWITCH__)
+        atv2InstrNoteIpu(ok);
+        if (atv2IpuLog)
+        {
+            ++s_atv2IpuLogs;
+            const uint32_t atv2DstNzAfter =
+                atv2IpuRange ? atv2InstrNonzeroBytes(getMemPtr(rdram, dst), static_cast<size_t>(outBytes)) : 0u;
+            char atv2Buf[200];
+            std::snprintf(atv2Buf, sizeof(atv2Buf),
+                          "ipu: call %u %ux%u size=%u range=%d srcNz=%u dstNz=%u->%u ok=%d t=%llu", s_atv2IpuLogs, width,
+                          height, size, atv2IpuRange ? 1 : 0, atv2SrcNz, atv2DstNzBefore, atv2DstNzAfter, ok ? 1 : 0,
+                          static_cast<unsigned long long>(atv2InstrMs()));
+            atv2InstrLog(atv2Buf);
+        }
+#endif
         if (s_logs < 12u || (!ok && s_failed <= 32u))
         {
             ++s_logs;
@@ -6295,49 +6332,154 @@ namespace
             std::memcpy(&bytes, record + 0x20u, 4u);
             if (!sameDiscPath(reinterpret_cast<const char *>(getConstMemPtr(rdram, path)), discPath))
                 continue;
-            std::ifstream image(PS2Runtime::getIoPaths().cdImage, std::ios::binary);
+#if defined(__SWITCH__)
+            // TRIAGE4 made this stream persistent and never-closed;
+            // TRIAGE7 removes the stream: its open/seek/read still
+            // dispatched through newlib's devoptab on the EE thread,
+            // and the deko5 arm died in exactly that class (the entry
+            // thread's _lseek_r, +0x30) once this traffic began. The
+            // read now goes through the raw libnx FS service
+            // (atv2_hostfile.h) -- positional, no FILE*, any thread.
+            {
+                char buf[192];
+                std::snprintf(buf, sizeof(buf), "overlays: disc read begin lbn=%u bytes=%u",
+                              static_cast<unsigned>(lbn), static_cast<unsigned>(bytes));
+                atv2HostLog(buf);
+            }
+            data.resize(bytes);
+            const long long discGot = atv2hostfile::readRange(
+                PS2Runtime::getIoPaths().cdImage.string(),
+                static_cast<uint64_t>(lbn) * 2048ull, data.data(), bytes);
+            const bool discReadOk = discGot == static_cast<long long>(bytes);
+            {
+                char buf[128];
+                std::snprintf(buf, sizeof(buf), "overlays: disc read done ok=%d got=%lld",
+                              discReadOk ? 1 : 0, discGot);
+                atv2HostLog(buf);
+            }
+            return discReadOk;
+#else
+            std::ifstream imageStorage(PS2Runtime::getIoPaths().cdImage, std::ios::binary);
+            std::ifstream &image = imageStorage;
+#endif
+#if !defined(__SWITCH__)
             data.resize(bytes);
             image.seekg(static_cast<std::streamoff>(lbn) * 2048);
             image.read(reinterpret_cast<char *>(data.data()), static_cast<std::streamsize>(bytes));
-            return image.gcount() == static_cast<std::streamsize>(bytes);
+            const bool readOk = image.gcount() == static_cast<std::streamsize>(bytes);
+            return readOk;
+#endif
         }
         return false;
     }
 
     void installDiscOverlays(uint8_t *rdram)
     {
+#if defined(__SWITCH__)
+        atv2HostLog("overlays: install begin");
+#endif
         std::vector<std::pair<std::string, std::vector<uint8_t>>> files;
         if (!atv2BuildSuzukiDz400Files([rdram](const std::string &path, std::vector<uint8_t> &data)
                                        { return readRetailDiscFile(rdram, path, data); },
                                        files))
             return;
+#if defined(__SWITCH__)
+        atv2HostLog("overlays: build files done");
+#endif
         const PS2Runtime::IoPaths &paths = PS2Runtime::getIoPaths();
         const std::filesystem::path dir =
             (paths.elfDirectory.empty() ? std::filesystem::path(".cdcache") : paths.elfDirectory / ".cdcache") /
             "atv2_dz400";
+#if defined(__SWITCH__)
+        // TRIAGE7: directory creation through the raw FS service, not
+        // std::filesystem (which resolves through the same newlib
+        // device layer this install must stay out of).
+        atv2HostLog("overlays: cache dir begin");
+        const bool dirOk = atv2hostfile::createDirectories(dir.string());
+        {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "overlays: cache dir ready ok=%d", dirOk ? 1 : 0);
+            atv2HostLog(buf);
+        }
+        if (!dirOk)
+            return;
+#else
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
+#endif
         std::vector<DiscOverlay> overlays;
         uint32_t lbn = kDiscOverlayLbn;
         for (const auto &[discPath, data] : files)
         {
             const size_t leaf = discPath.find_last_of('\\') + 1u;
-            const std::filesystem::path host = dir / discPath.substr(leaf, discPath.find(';') - leaf);
+            const std::string leafName = discPath.substr(leaf, discPath.find(';') - leaf);
+            const std::filesystem::path host = dir / leafName;
+#if defined(__SWITCH__)
+            // TRIAGE7: the cache write goes through the raw FS service
+            // (create/truncate + positional write + flush + IPC close),
+            // not a std::ofstream -- no newlib handle op on this thread.
+            {
+                char buf[192];
+                std::snprintf(buf, sizeof(buf), "overlays: file write begin %s bytes=%zu",
+                              leafName.c_str(), data.size());
+                atv2HostLog(buf);
+            }
+            const bool writeOk = atv2hostfile::writeFileTrunc(host.string(), data.data(), data.size());
+            {
+                char buf[192];
+                std::snprintf(buf, sizeof(buf), "overlays: file write done %s ok=%d",
+                              leafName.c_str(), writeOk ? 1 : 0);
+                atv2HostLog(buf);
+            }
+#else
             std::ofstream out(host, std::ios::binary | std::ios::trunc);
             out.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
             out.close();
-            if (!out || !ps2_stubs::registerCdOverlayFile(discPath, host, lbn))
+            const bool writeOk = static_cast<bool>(out);
+#endif
+            if (!writeOk || !ps2_stubs::registerCdOverlayFile(discPath, host, lbn))
             {
+#if defined(__SWITCH__)
+                // TRIAGE7: no direct stdio writes on the EE thread; the
+                // deferred log is the only diagnostic channel here.
+                {
+                    char buf[256];
+                    std::snprintf(buf, sizeof(buf), "overlays: could not serve %s; DZ400 stays out",
+                                  leafName.c_str());
+                    atv2HostLog(buf);
+                }
+#else
                 std::cerr << "[ATV2:DZ400] could not serve " << host.string()
                           << "; the Suzuki DZ400 stays out of the menus" << std::endl;
+#endif
                 return;
             }
             overlays.push_back({discPath, lbn, static_cast<uint32_t>(data.size())});
             lbn += (static_cast<uint32_t>(data.size()) + 2047u) / 2048u + 16u;
         }
         g_discOverlays = std::move(overlays);
+#if defined(__SWITCH__)
+        {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "overlays: install done (%u files)",
+                          static_cast<unsigned>(g_discOverlays.size()));
+            atv2HostLog(buf);
+        }
+#endif
+#if defined(__SWITCH__)
+        // TRIAGE7: routed through the deferred log like every other
+        // install diagnostic (a direct std::cerr write here would be
+        // an EE-thread stdio op at the very end of the install).
+        {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "overlays: DZ400 added to the quad roster (%u files)",
+                          static_cast<unsigned>(g_discOverlays.size()));
+            atv2HostLog(buf);
+        }
+#else
         std::cerr << "[ATV2:DZ400] Suzuki DZ400 added to the quad roster (" << g_discOverlays.size()
                   << " disc files in " << dir.string() << ")" << std::endl;
+#endif
     }
 
     void findDiscFile33f510(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -6346,6 +6488,9 @@ namespace
         if (!s_installed)
         {
             s_installed = true;
+#if defined(__SWITCH__)
+            atv2HostLog("overlays: first find-disc call, installing");
+#endif
             installDiscOverlays(rdram);
         }
         const char *name = reinterpret_cast<const char *>(getConstMemPtr(rdram, getRegU32(ctx, 4)));

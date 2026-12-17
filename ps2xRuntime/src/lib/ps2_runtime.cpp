@@ -24,12 +24,46 @@
 #include <chrono>
 #include <atomic>
 #include <thread>
+#if defined(__SWITCH__)
+#include <pthread.h>
+#include <functional>
+#include "../../switch/atv2_diag.h"
+#if defined(__SWITCH__)
+#include "../../switch/atv2_instr.h"
+#endif
+#endif
 #include <unordered_map>
 #include <sstream>
 #ifdef _MSC_VER
 #include <intrin.h>
 #else
 #include <x86intrin.h>
+#endif
+
+// TRIAGE11: sse2neon __rdtsc reads cntvct_el0, which Horizon does not
+// expose to userland (deko9 trapped there timing the first VU1 MSCAL).
+// libnx armGetSystemTick reads cntpct_el0. Diagnostic timing only:
+// noteVu1Run self-calibrates against steady_clock, other counters
+// change tick scale, not behaviour. Desktop unchanged.
+#if defined(__SWITCH__)
+#include <switch/arm/counter.h>
+#endif
+static inline uint64_t atv2HostTicks()
+{
+#if defined(__SWITCH__)
+    return armGetSystemTick();
+#else
+    return __rdtsc();
+#endif
+}
+
+#if defined(__SWITCH__)
+static std::atomic<bool> g_atv2FirstVu1Done{false};
+static inline void atv2FirstVu1Done()
+{
+    if (!g_atv2FirstVu1Done.exchange(true, std::memory_order_relaxed))
+        atv2HostLog("vu1: first VU1 run done");
+}
 #endif
 
 namespace ps2_stubs
@@ -92,13 +126,16 @@ extern uint64_t g_vu1RunsGeneric;
 static void noteVu1Run(uint32_t startPc, uint64_t cyclesBefore, uint64_t cyclesAfter, uint64_t tscStart)
 {
     static std::chrono::steady_clock::time_point s_windowStart = std::chrono::steady_clock::now();
-    static uint64_t s_windowTsc = __rdtsc();
+    static uint64_t s_windowTsc = atv2HostTicks();
     static uint64_t s_runs = 0, s_cycles = 0, s_budgetHits = 0, s_hostTicks = 0;
     static uint64_t s_rebuildsBefore = 0, s_steppedBefore = 0, s_genericBefore = 0;
     static uint32_t s_maxPc = 0;
     static uint64_t s_maxCycles = 0;
-    const uint64_t tsc = __rdtsc();
+    const uint64_t tsc = atv2HostTicks();
     const uint64_t used = cyclesAfter - cyclesBefore;
+#if defined(__SWITCH__)
+    atv2InstrNoteVu1Run(used, tsc - tscStart, used >= 65536u); // deko11 window counters
+#endif
     ++s_runs;
     s_cycles += used;
     s_budgetHits += used >= 65536u ? 1u : 0u;
@@ -146,7 +183,12 @@ static void finishCutVu1Program(Resume &&resume)
 {
     static const bool s_abandon = std::getenv("ATV_VU1_ABANDON_CUT") != nullptr;
     for (uint32_t extra = 0; !s_abandon && !g_vu1DropCutPrograms && g_vu1ProgramCut && extra < 8u; ++extra)
+    {
+#if defined(__SWITCH__)
+        atv2InstrNoteVu1Resume(); // deko12: real cut/resume count
+#endif
         resume();
+    }
 }
 
 static bool missingInterpEnabled()
@@ -552,6 +594,17 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         s_hasUploadedFrame = true;
         return;
     }
+#if defined(__SWITCH__)
+    {
+        static std::atomic<bool> s_first{false};
+        if (!s_first.exchange(true, std::memory_order_relaxed))
+        {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "frame: first latched frame copied %ux%u displayFbp=%u sourceFbp=%u", width, height, displayFbp, sourceFbp);
+            atv2HostLog(buf);
+        }
+    }
+#endif
 
     PS2_IF_AGRESSIVE_LOGS({
         static uint32_t s_uploadDebugCount = 0u;
@@ -761,7 +814,10 @@ bool PS2Runtime::syncCoreSubsystems()
     m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
     // Temporary recomp diagnostic: retain the existing fixed-size GS event history so
     // the black-frame trace can distinguish valid GIF parsing from DMA-only traffic.
-    m_gs.setDebugHistoryPaused(false);
+#if defined(__SWITCH__)
+    if (atv2PerfDebugHistory()) // deko12 ini, default on = deko11
+#endif
+        m_gs.setDebugHistoryPaused(false);
     m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
                                     { m_gs.processGIFPacket(data, size); });
     m_memory.setGifArbiter(&m_gifArbiter);
@@ -786,7 +842,18 @@ bool PS2Runtime::syncCoreSubsystems()
                                      const uint32_t fbrst = onWorker ? PS2Memory::gsWorkerVu0Fbrst() : cpuContext->vu0_fbrst;
                                      m_vu1.state().dBitEnabled = (fbrst & (1u << 10)) != 0u;
                                      m_vu1.state().tBitEnabled = (fbrst & (1u << 11)) != 0u;
-                                     const uint64_t vuHostStart = __rdtsc();
+#if defined(__SWITCH__)
+                                     {
+                                         static std::atomic<bool> s_first{false};
+                                         if (!s_first.exchange(true, std::memory_order_relaxed))
+                                         {
+                                             char buf[160];
+                                             std::snprintf(buf, sizeof(buf), "vu1: first MSCAL begin startPC=0x%X top=%u itop=%u worker=%d", startPC, top, itop, onWorker ? 1 : 0);
+                                             atv2HostLog(buf);
+                                         }
+                                     }
+#endif
+                                     const uint64_t vuHostStart = atv2HostTicks();
                                      const uint64_t vuCyclesBefore = m_vu1.state().cycles;
                                      atvTimeline(14u, 0u, 0u); // ATV_TIMELINE: a VU1 run
                                      m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
@@ -798,6 +865,18 @@ bool PS2Runtime::syncCoreSubsystems()
                                                                         m_vu1.state().top, m_vu1.state().itop, 65536); });
                                      atvTimeline(14u, 1u, 0u);
                                      noteVu1Run(startPC, vuCyclesBefore, m_vu1.state().cycles, vuHostStart);
+#if defined(__SWITCH__)
+                                     {
+                                         static std::atomic<bool> s_first{false};
+                                         if (!s_first.exchange(true, std::memory_order_relaxed))
+                                         {
+                                             char buf[160];
+                                             std::snprintf(buf, sizeof(buf), "vu1: first MSCAL done startPC=0x%X cycles=%llu", startPC, (unsigned long long)(m_vu1.state().cycles - vuCyclesBefore));
+                                             atv2HostLog(buf);
+                                         }
+                                         atv2FirstVu1Done();
+                                     }
+#endif
                                      if (onWorker)
                                          return;
                                      cpuContext->vu0_vpu_stat =
@@ -816,7 +895,18 @@ bool PS2Runtime::syncCoreSubsystems()
                                      const uint32_t fbrst = onWorker ? PS2Memory::gsWorkerVu0Fbrst() : cpuContext->vu0_fbrst;
                                      m_vu1.state().dBitEnabled = (fbrst & (1u << 10)) != 0u;
                                      m_vu1.state().tBitEnabled = (fbrst & (1u << 11)) != 0u;
-                                     const uint64_t vuHostStart = __rdtsc();
+#if defined(__SWITCH__)
+                                     {
+                                         static std::atomic<bool> s_first{false};
+                                         if (!s_first.exchange(true, std::memory_order_relaxed))
+                                         {
+                                             char buf[160];
+                                             std::snprintf(buf, sizeof(buf), "vu1: first MSCNT begin top=%u itop=%u worker=%d", top, itop, onWorker ? 1 : 0);
+                                             atv2HostLog(buf);
+                                         }
+                                     }
+#endif
+                                     const uint64_t vuHostStart = atv2HostTicks();
                                      const uint64_t vuCyclesBefore = m_vu1.state().cycles;
                                      atvTimeline(14u, 0u, 1u); // ATV_TIMELINE: a VU1 run (MSCNT)
                                      m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
@@ -828,6 +918,18 @@ bool PS2Runtime::syncCoreSubsystems()
                                                                         m_vu1.state().top, m_vu1.state().itop, 65536); });
                                      atvTimeline(14u, 1u, 1u);
                                      noteVu1Run(0xFFFFu, vuCyclesBefore, m_vu1.state().cycles, vuHostStart);
+#if defined(__SWITCH__)
+                                     {
+                                         static std::atomic<bool> s_first{false};
+                                         if (!s_first.exchange(true, std::memory_order_relaxed))
+                                         {
+                                             char buf[160];
+                                             std::snprintf(buf, sizeof(buf), "vu1: first MSCNT done cycles=%llu", (unsigned long long)(m_vu1.state().cycles - vuCyclesBefore));
+                                             atv2HostLog(buf);
+                                         }
+                                         atv2FirstVu1Done();
+                                     }
+#endif
                                      if (onWorker)
                                          return;
                                      cpuContext->vu0_vpu_stat =
@@ -871,7 +973,13 @@ bool PS2Runtime::initialize(const char *title)
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
 #else
         SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+#if defined(__SWITCH__)
+        atv2Stage("initialize: InitWindow begin");
+#endif
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
+#if defined(__SWITCH__)
+        atv2Stage("initialize: InitWindow done");
+#endif
         // ATV_GS_BACKEND=gpu renders at ATV_GS_SCALE (default 2): open the window that much
         // bigger, within 90% of the monitor.
         if (const char *gsBackend = std::getenv("ATV_GS_BACKEND"); gsBackend && std::strcmp(gsBackend, "gpu") == 0)
@@ -903,7 +1011,13 @@ bool PS2Runtime::initialize(const char *title)
             SetWindowSize(w, h);
             SetWindowPosition((GetMonitorWidth(monitor) - w) / 2, (GetMonitorHeight(monitor) - h) / 2);
         }
+#if defined(__SWITCH__)
+        atv2Stage("initialize: InitAudioDevice begin");
+#endif
         InitAudioDevice();
+#if defined(__SWITCH__)
+        atv2Stage("initialize: InitAudioDevice done");
+#endif
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
 #endif
         SetTargetFPS(60);
@@ -1558,6 +1672,13 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
                                      GuestBranchKind kind,
                                      const char *debugName)
 {
+#if defined(__SWITCH__)
+    {
+        static std::atomic<bool> s_atv2FirstDispatch{false};
+        if (!s_atv2FirstDispatch.exchange(true, std::memory_order_relaxed))
+            atv2HostLog("ee: first guest branch dispatch");
+    }
+#endif
     ctx->pc = targetPc;
     const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
 
@@ -2615,8 +2736,51 @@ void PS2Runtime::HandleIntegerOverflow(R5900Context *ctx)
     raiseCop0Exception(ctx, EXCEPTION_INTEGER_OVERFLOW);
 }
 
+#if defined(__SWITCH__)
+namespace
+{
+    // The recompiled guest nests native calls deeply and some generated
+    // functions have very large frames; upstream reserves 64 MiB of stack
+    // per thread on Windows (/STACK:67108864). std::thread's default stack
+    // on this target is not under our control, so the EE thread is spawned
+    // as a pthread with an explicit stack size (see run()).
+    struct Ps2xThreadTask
+    {
+        std::function<void()> fn;
+    };
+
+    void *ps2xThreadTrampoline(void *arg)
+    {
+        auto *task = static_cast<Ps2xThreadTask *>(arg);
+        task->fn();
+        delete task;
+        return nullptr;
+    }
+
+    bool ps2xSpawnBigStackThread(pthread_t &out, std::function<void()> fn, size_t stackBytes)
+    {
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr) != 0)
+            return false;
+        pthread_attr_setstacksize(&attr, stackBytes);
+        auto *task = new Ps2xThreadTask{std::move(fn)};
+        const int rc = pthread_create(&out, &attr, &ps2xThreadTrampoline, task);
+        pthread_attr_destroy(&attr);
+        if (rc != 0)
+        {
+            delete task;
+            return false;
+        }
+        return true;
+    }
+} // namespace
+#endif
+
 void PS2Runtime::run()
 {
+#if defined(__SWITCH__)
+    atv2Stage("run: resets begin");
+#endif
     m_stopRequested.store(false, std::memory_order_relaxed);
     ps2_stubs::resetSifState();
     resetIop();
@@ -2631,24 +2795,58 @@ void PS2Runtime::run()
     m_debugSp.store(static_cast<uint32_t>(_mm_extract_epi32(m_cpuContext.r[29], 0)), std::memory_order_relaxed);
     m_debugGp.store(static_cast<uint32_t>(_mm_extract_epi32(m_cpuContext.r[28], 0)), std::memory_order_relaxed);
 
+#if defined(__SWITCH__)
+    atv2Stage("run: ee kernel state ready");
+#endif
     RUNTIME_LOG("Starting execution at address 0x" << std::hex << m_cpuContext.pc << std::dec);
 
     // A blank image to use as a framebuffer
+#if defined(__SWITCH__)
+    {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "run: frame image gen begin %dx%d", FB_WIDTH, FB_HEIGHT);
+        atv2HostLog(buf);
+    }
+#endif
     Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
+#if defined(__SWITCH__)
+    {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "run: frame image gen done w=%d h=%d fmt=%d data=%p",
+                      blank.width, blank.height, static_cast<int>(blank.format), blank.data);
+        atv2HostLog(buf);
+    }
+#endif
+    atv2Stage("run: frame texture load begin");
     Texture2D frameTex = LoadTextureFromImage(blank);
     UnloadImage(blank);
+#if defined(__SWITCH__)
+    atv2Stage("run: frame texture created");
+#endif
 
     std::atomic<bool> gameThreadFinished{false};
 
+#if defined(__SWITCH__)
+    auto gameThreadBody = [&]()
+                           {
+#else
     std::thread gameThread([&]()
                            {
+#endif
         ThreadNaming::SetCurrentThreadName("GameThread");
+#if defined(__SWITCH__)
+        atv2MarkEeThread();
+        atv2Stage("ee: thread entry");
+#endif
         // The EE FPU and VU0 flush denormal inputs and results to zero; match that on the host
         // (FTZ | DAZ) so tiny values don't turn into huge reciprocals.
         _mm_setcsr(_mm_getcsr() | 0x8040u);
         try
         {
             m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);
+#if defined(__SWITCH__)
+            atv2Stage("ee: scheduler reset done, run begin");
+#endif
             m_eeScheduler->run();
             uint32_t pc = m_debugPc.load(std::memory_order_relaxed);
             RUNTIME_LOG("Game thread returned. PC=0x" << std::hex << pc
@@ -2662,12 +2860,35 @@ void PS2Runtime::run()
         {
             std::cerr << "Error during program execution: unknown exception" << std::endl;
         }
-        gameThreadFinished.store(true, std::memory_order_release); });
+        gameThreadFinished.store(true, std::memory_order_release); }
+#if defined(__SWITCH__)
+    ;
+    pthread_t gameThread{};
+    atv2Stage("run: ee thread spawn begin");
+    const bool gameThreadSpawned =
+        ps2xSpawnBigStackThread(gameThread, gameThreadBody,
+                                static_cast<size_t>(g_atv2DiagConfig.eeStackMb) * 1024u * 1024u);
+    if (!gameThreadSpawned)
+    {
+        std::cerr << "[host] failed to spawn the EE thread with a 64 MiB stack" << std::endl;
+        gameThreadFinished.store(true, std::memory_order_release);
+    }
+    atv2Stage(gameThreadSpawned ? "run: ee thread spawned" : "run: ee thread spawn FAILED");
+#else
+    );
+#endif
 
     uint64_t tick = 0;
     uint64_t hostFrames = 0;
+#if defined(__SWITCH__)
+    atv2Stage("run: present loop begin");
+    bool atv2FirstPresent = true;
+#endif
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {
+#if defined(__SWITCH__)
+        atv2HostLogDrain();
+#endif
         ++hostFrames;
         if (g_ps2GuestVsyncCounterAddr != 0u || g_ps2GuestVsyncCounterAddr2 != 0u)
         {
@@ -2896,7 +3117,31 @@ void PS2Runtime::run()
             m_debugUiDrawCallback(*this, m_debugUiUserData);
         }
         EndDrawing();
+#if defined(__SWITCH__)
+        if (atv2FirstPresent)
+        {
+            atv2FirstPresent = false;
+            atv2Stage("run: first present done");
+        }
+        {
+            static uint64_t s_atv2Presents = 0;
+            ++s_atv2Presents;
+            if (s_atv2Presents == 2 || s_atv2Presents == 3 || s_atv2Presents == 5 ||
+                s_atv2Presents == 10 || (s_atv2Presents % 60) == 0)
+            {
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), "run: present %llu done",
+                              static_cast<unsigned long long>(s_atv2Presents));
+                atv2HostLog(buf);
+            }
+        }
+#endif
         atvTimeline(44u, 1u, 0u);
+#if defined(__SWITCH__)
+        atvTimeline(48u, 0u, 0u); // deko11: the instrument's own window dump
+        atv2InstrWindowDump(eeScheduler().currentVSyncTick());
+        atvTimeline(48u, 1u, 0u);
+#endif
 
         // ATV_PERIODIC_SCREENSHOT=1: save the window to recomp_screen.png every 300 vsync ticks (a
         // bring-up aid). Off by default: the read-back and PNG encode on this thread stalled the
@@ -2923,10 +3168,17 @@ void PS2Runtime::run()
     }
 
     requestStop();
+#if defined(__SWITCH__)
+    if (gameThreadSpawned)
+    {
+        pthread_join(gameThread, nullptr);
+    }
+#else
     if (gameThread.joinable())
     {
         gameThread.join();
     }
+#endif
 
     if (m_debugUiInitialized && m_debugUiShutdownCallback)
     {

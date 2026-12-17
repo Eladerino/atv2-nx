@@ -234,7 +234,12 @@ namespace
             return false;
         }
 
+#if defined(__SWITCH__)
+        // TRIAGE5: leaked, never destroyed (EE-thread stdio close hazard).
+        std::ifstream &file = *new std::ifstream(hostPath, std::ios::binary);
+#else
         std::ifstream file(hostPath, std::ios::binary);
+#endif
         if (!file)
         {
             errorOut = "failed to open ELF";

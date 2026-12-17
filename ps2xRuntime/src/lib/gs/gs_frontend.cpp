@@ -3,6 +3,10 @@
 #include "gs_gpu_backend.h"
 #include "ps2_log.h"
 #include "ThreadNaming.h"
+#if defined(__SWITCH__)
+#include "../../../switch/atv2_diag.h"
+#include "../../../switch/atv2_instr.h"
+#endif
 #include "runtime/ps2_memory.h"
 #include <atomic>
 #include <algorithm>
@@ -35,7 +39,436 @@ void gsGpuSubmitMany(GSRasterBackend *backend, const GSPrimitiveBatch *const *ba
 // seconds; the next Flip after that writes all of them to <file> (default atv_timeline.bin).
 // Off: one test of g_atvTimelineOn per call, inlined in the files with the busiest spans
 // (the VIF1/VU1 worker's ~50K a frame cost ~1% of it as calls).
+#if defined(__SWITCH__)
+// deko11 measurement instrument (TRIAGE12). On Switch the ATV_TIMELINE spans
+// are always on, but aggregated in memory per thread and per kind (span count
+// plus armGetSystemTick ticks) instead of recorded to a file; the entry thread
+// writes one window every ~5 s through the host log (atv2InstrWindowDump).
+bool g_atvTimelineOn = true;
+extern bool g_atvRaceStarted; // vu/ps2_vu1_core.cpp
+namespace atv2prof
+{
+    constexpr uint32_t kKinds = 64u;
+    constexpr uint16_t kCalibKind = 63u;
+    constexpr uint32_t kMaxThreads = 32u;
+    struct ThreadAcc
+    {
+        std::atomic<uint64_t> ticks[kKinds]{};
+        std::atomic<uint64_t> count[kKinds]{};
+        std::atomic<uint64_t> siteTicks[2][8]{}; // [0] kind 2 by fence site, [1] kind 24 by drain site
+        uint64_t start[kKinds]{};
+        uint16_t firstKind = 0u;
+    };
+    std::mutex g_regMutex;
+    ThreadAcc *g_threads[kMaxThreads] = {};
+    std::atomic<uint32_t> g_threadCount{0u};
+    std::atomic<uint32_t> g_overflowThreads{0u};
+    ThreadAcc g_overflow; // shared by threads past kMaxThreads; never reported per kind
+    thread_local ThreadAcc *t_acc = nullptr;
+
+    // Single writer per counter: no read-modify-write atomics on hot paths.
+    inline void bump(std::atomic<uint64_t> &a, uint64_t d)
+    {
+        a.store(a.load(std::memory_order_relaxed) + d, std::memory_order_relaxed);
+    }
+
+    ThreadAcc *registerThread(uint16_t kind)
+    {
+        ThreadAcc *t = &g_overflow;
+        {
+            std::lock_guard<std::mutex> lock(g_regMutex);
+            const uint32_t n = g_threadCount.load(std::memory_order_relaxed);
+            if (n < kMaxThreads)
+            {
+                t = new ThreadAcc();
+                t->firstKind = kind;
+                g_threads[n] = t;
+                g_threadCount.store(n + 1u, std::memory_order_release);
+            }
+            else
+            {
+                g_overflowThreads.store(g_overflowThreads.load(std::memory_order_relaxed) + 1u,
+                                        std::memory_order_relaxed);
+            }
+        }
+        t_acc = t;
+        return t;
+    }
+
+    inline void record(uint16_t kind, uint8_t phase, uint16_t arg)
+    {
+        if (kind >= kKinds || kind == 14u) // 14 duplicates noteVu1Run's per-run timing
+            return;
+        ThreadAcc *t = t_acc ? t_acc : registerThread(kind);
+        const uint64_t now = armGetSystemTick();
+        if (phase == 0u)
+        {
+            t->start[kind] = now;
+            return;
+        }
+        bump(t->count[kind], 1u);
+        if (phase != 1u)
+            return;
+        const uint64_t s = t->start[kind];
+        if (s == 0u)
+            return;
+        t->start[kind] = 0u;
+        const uint64_t d = now - s;
+        bump(t->ticks[kind], d);
+        if ((kind == 2u || kind == 24u) && arg < 8u)
+            bump(t->siteTicks[kind == 24u ? 1 : 0][arg], d);
+    }
+
+    std::atomic<uint64_t> g_upN[64]{}, g_upBytes[64]{}, g_upNz[64]{};
+    std::atomic<uint32_t> g_ct16PreLogs{0u}, g_ct16RaceLogs{0u}, g_terrainUpLogs{0u};
+    std::atomic<uint32_t> g_probeGround{0u}, g_probeGroundOther{0u}, g_probeSky{0u};
+    std::atomic<uint64_t> g_ipuCalls{0u}, g_ipuOk{0u};
+    std::atomic<uint64_t> g_gsQueueHigh{0u};
+    std::atomic<uint32_t> g_bands{0u}, g_hwc{0u};
+    std::atomic<uint64_t> g_interpEntries{0u};
+    std::atomic<uint32_t> g_feState{0xFFFFFFFFu};
+    std::atomic<uint64_t> g_flips{0u}, g_feChanges{0u};
+    std::atomic<uint64_t> g_vu1Runs{0u}, g_vu1Cycles{0u}, g_vu1HostTicks{0u}, g_vu1BudgetHits{0u};
+    std::atomic<uint64_t> g_base{0u};
+    // deko12
+    std::atomic<uint64_t> g_guestVsync{0u}, g_vu1Resumes{0u};
+    std::atomic<uint64_t> g_cmds{0u}, g_prims{0u}, g_gifPackets{0u}, g_draws{0u}, g_culled{0u};
+}
+
+void atv2InstrLog(const char *line)
+{
+    atv2HostLogDeferred(line);
+}
+
+// deko12 perf accessors (config loaded in switch_main before any thread).
+int atv2PerfIopPace() { return g_atv2DiagConfig.iopPace; }
+uint64_t atv2PerfGuestVsync() { return atv2prof::g_guestVsync.load(std::memory_order_relaxed); }
+int atv2PerfGsBands() { return g_atv2DiagConfig.gsBands; }
+bool atv2PerfBandPipeline() { return g_atv2DiagConfig.gsBandPipeline != 0; }
+bool atv2PerfDebugHistory() { return g_atv2DiagConfig.gsDebugHistory != 0; }
+bool atv2PerfCensus() { return g_atv2DiagConfig.instrCensus != 0; }
+size_t atv2PerfQueueMax() { return static_cast<size_t>(g_atv2DiagConfig.gsQueueMax); }
+void atv2InstrNoteVu1Resume() { atv2prof::bump(atv2prof::g_vu1Resumes, 1u); }
+void atv2PerfThreadNote(const char *role)
+{
+    // Log only, no pinning in deko12 (defaults unknown; pinning is a later arm).
+    s32 prio = -1, core = -1;
+    u64 mask = 0;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    svcGetThreadCoreMask(&core, &mask, CUR_THREAD_HANDLE);
+    char buf[192];
+    std::snprintf(buf, sizeof(buf), "thread12: %s prio=0x%x preferred=%d mask=%llx cpu=%u", role,
+                  static_cast<unsigned>(prio), core, static_cast<unsigned long long>(mask),
+                  static_cast<unsigned>(svcGetCurrentProcessorNumber()));
+    atv2InstrLog(buf);
+}
+extern uint64_t g_vu1CycleTotal; // vu/ps2_vu1_core.cpp, real cycles (deko11 delta was broken)
+
+uint64_t atv2InstrMs()
+{
+    const uint64_t now = armGetSystemTick();
+    uint64_t base = atv2prof::g_base.load(std::memory_order_relaxed);
+    if (base == 0u)
+    {
+        uint64_t expected = 0u;
+        atv2prof::g_base.compare_exchange_strong(expected, now);
+        base = atv2prof::g_base.load(std::memory_order_relaxed);
+    }
+    return armTicksToNs(now - base) / 1000000u;
+}
+
+uint32_t atv2InstrNonzeroBytes(const uint8_t *data, size_t bytes)
+{
+    if (!data)
+        return 0u;
+    uint32_t nz = 0u;
+    size_t i = 0u;
+    constexpr uint64_t kLow7 = 0x7F7F7F7F7F7F7F7Full;
+    for (; i + 8u <= bytes; i += 8u)
+    {
+        uint64_t w;
+        std::memcpy(&w, data + i, 8u);
+        if (w == 0u)
+            continue;
+        const uint64_t zeroHigh = ~(((w & kLow7) + kLow7) | w | kLow7); // high bit set per zero byte
+        nz += 8u - static_cast<uint32_t>(__builtin_popcountll(zeroHigh));
+    }
+    for (; i < bytes; ++i)
+        nz += data[i] != 0u ? 1u : 0u;
+    return nz;
+}
+
+void atv2InstrNoteUpload(uint32_t dpsm, uint32_t dbp, const uint8_t *data, uint32_t bytes)
+{
+    using namespace atv2prof;
+    const uint32_t nz = atv2InstrNonzeroBytes(data, bytes);
+    const uint32_t i = dpsm & 63u;
+    bump(g_upN[i], 1u);
+    bump(g_upBytes[i], bytes);
+    bump(g_upNz[i], nz);
+    const bool race = g_raceLoadStarted;
+    const bool ct16 = dpsm == 0x02u || dpsm == 0x0Au;
+    std::atomic<uint32_t> &ct16Logs = race ? g_ct16RaceLogs : g_ct16PreLogs;
+    const bool logCt16 = ct16 && ct16Logs.load(std::memory_order_relaxed) < (race ? 12u : 4u);
+    const bool logTerrain = (dbp == 0x3880u || dbp == 0x3A80u) && g_terrainUpLogs.load(std::memory_order_relaxed) < 24u;
+    if (!logCt16 && !logTerrain)
+        return;
+    if (logCt16)
+        ct16Logs.store(ct16Logs.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+    if (logTerrain)
+        g_terrainUpLogs.store(g_terrainUpLogs.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+    char buf[200];
+    std::snprintf(buf, sizeof(buf), "up: %s dpsm=0x%02x dbp=0x%x bytes=%u nz=%u raceLoad=%d fe=%d t=%llu",
+                  logTerrain ? "terrain" : "ct16", dpsm, dbp, bytes, nz, race ? 1 : 0,
+                  static_cast<int>(g_feState.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(atv2InstrMs()));
+    atv2InstrLog(buf);
+}
+
+void atv2InstrNoteIpu(bool ok)
+{
+    atv2prof::bump(atv2prof::g_ipuCalls, 1u);
+    if (ok)
+        atv2prof::bump(atv2prof::g_ipuOk, 1u);
+}
+
+void atv2InstrNoteGsQueue(size_t depth)
+{
+    if (depth > atv2prof::g_gsQueueHigh.load(std::memory_order_relaxed))
+        atv2prof::g_gsQueueHigh.store(depth, std::memory_order_relaxed);
+}
+
+void atv2InstrNoteBands(uint32_t bands, uint32_t hardwareConcurrency)
+{
+    atv2prof::g_bands.store(bands, std::memory_order_relaxed);
+    atv2prof::g_hwc.store(hardwareConcurrency, std::memory_order_relaxed);
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "gs: raster bands=%u hardware_concurrency=%u", bands, hardwareConcurrency);
+    atv2InstrLog(buf);
+}
+
+void atv2InstrNoteInterpEntry()
+{
+    atv2prof::bump(atv2prof::g_interpEntries, 1u);
+}
+
+void atv2InstrNoteFeState(uint32_t feState)
+{
+    using namespace atv2prof;
+    bump(g_flips, 1u);
+    const uint32_t prev = g_feState.load(std::memory_order_relaxed);
+    if (prev == feState)
+        return;
+    g_feState.store(feState, std::memory_order_relaxed);
+    bump(g_feChanges, 1u);
+    if (g_feChanges.load(std::memory_order_relaxed) > 64u)
+        return;
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "scene: fe %d -> %u flip=%llu raceLoad=%d t=%llu", static_cast<int>(prev), feState,
+                  static_cast<unsigned long long>(g_flips.load(std::memory_order_relaxed)), g_raceLoadStarted ? 1 : 0,
+                  static_cast<unsigned long long>(atv2InstrMs()));
+    atv2InstrLog(buf);
+}
+
+void atv2InstrNoteVu1Run(uint64_t cycles, uint64_t hostTicks, bool budgetHit)
+{
+    using namespace atv2prof;
+    bump(g_vu1Runs, 1u);
+    bump(g_vu1Cycles, cycles);
+    bump(g_vu1HostTicks, hostTicks);
+    if (budgetHit)
+        bump(g_vu1BudgetHits, 1u);
+}
+
+bool atv2InstrProbeArmed(bool ground, bool terrainTexture)
+{
+    using namespace atv2prof;
+    if (!g_raceLoadStarted || g_feState.load(std::memory_order_relaxed) == 5u)
+        return false;
+    std::atomic<uint32_t> &n = !ground ? g_probeSky : (terrainTexture ? g_probeGround : g_probeGroundOther);
+    const uint32_t cap = (ground && !terrainTexture) ? 8u : 16u;
+    const uint32_t v = n.load(std::memory_order_relaxed);
+    if (v >= cap)
+        return false;
+    n.store(v + 1u, std::memory_order_relaxed);
+    return true;
+}
+
+void atv2InstrWindowDump(uint64_t vsyncTick)
+{
+    using namespace atv2prof;
+    static uint64_t s_last = 0u, s_presents = 0u, s_lastPresents = 0u, s_lastVsync = 0u, s_lastFlips = 0u;
+    static uint64_t s_lastInterp = 0u, s_lastVu[4] = {}, s_lastPairs[6] = {};
+    static uint64_t s_prevTicks[kMaxThreads][kKinds] = {}, s_prevCount[kMaxThreads][kKinds] = {};
+    static uint64_t s_prevSite[kMaxThreads][2][8] = {};
+    static uint64_t s_upPrev[3][64] = {};
+    static uint32_t s_window = 0u;
+    static double s_nsPerSpan = -1.0;
+    const uint64_t now = armGetSystemTick();
+    g_guestVsync.store(vsyncTick, std::memory_order_relaxed); // deko12 iop_pace=guest
+    ++s_presents;
+    if (s_last == 0u)
+    {
+        s_last = now;
+        s_lastVsync = vsyncTick;
+        (void)atv2InstrMs();
+        return;
+    }
+    const uint64_t freq = armGetSystemTickFreq();
+    if (now - s_last < freq * 5u)
+        return;
+    if (s_nsPerSpan < 0.0)
+    {
+        // Self-calibration: the instrument's own cost per begin/end pair, warm cache.
+        const uint64_t c0 = armGetSystemTick();
+        for (int i = 0; i < 20000; ++i)
+        {
+            record(kCalibKind, 0u, 0u);
+            record(kCalibKind, 1u, 0u);
+        }
+        s_nsPerSpan = static_cast<double>(armTicksToNs(armGetSystemTick() - c0)) / 20000.0;
+    }
+    const double msPerTick = 1000.0 / static_cast<double>(freq);
+    const double wallMs = static_cast<double>(now - s_last) * msPerTick;
+    std::string out;
+    out.reserve(4096);
+    char buf[512];
+    const uint64_t flips = g_flips.load(std::memory_order_relaxed);
+    std::snprintf(buf, sizeof(buf),
+                  "prof: w=%u t=%llu wallMs=%.0f presents=%llu vsync=%llu flips=%llu fe=%d raceLoad=%d race=%d "
+                  "bands=%u hwc=%u nsPerSpan=%.0f",
+                  ++s_window, static_cast<unsigned long long>(atv2InstrMs()), wallMs,
+                  static_cast<unsigned long long>(s_presents - s_lastPresents),
+                  static_cast<unsigned long long>(vsyncTick - s_lastVsync),
+                  static_cast<unsigned long long>(flips - s_lastFlips),
+                  static_cast<int>(g_feState.load(std::memory_order_relaxed)), g_raceLoadStarted ? 1 : 0,
+                  g_atvRaceStarted ? 1 : 0, g_bands.load(std::memory_order_relaxed),
+                  g_hwc.load(std::memory_order_relaxed), s_nsPerSpan);
+    out += buf;
+    const uint32_t threads = std::min(g_threadCount.load(std::memory_order_acquire), kMaxThreads);
+    for (uint32_t ti = 0u; ti < threads; ++ti)
+    {
+        ThreadAcc *t = g_threads[ti];
+        std::snprintf(buf, sizeof(buf), "\nprof: th%u(k%u)", ti, static_cast<unsigned>(t->firstKind));
+        std::string line(buf);
+        uint64_t events = 0u;
+        for (uint32_t k = 0u; k < kKinds; ++k)
+        {
+            if (k == kCalibKind)
+                continue;
+            const uint64_t c = t->count[k].load(std::memory_order_relaxed);
+            const uint64_t tk = t->ticks[k].load(std::memory_order_relaxed);
+            const uint64_t dc = c - s_prevCount[ti][k], dt = tk - s_prevTicks[ti][k];
+            s_prevCount[ti][k] = c;
+            s_prevTicks[ti][k] = tk;
+            if (dc == 0u && dt == 0u)
+                continue;
+            events += dc;
+            std::snprintf(buf, sizeof(buf), " k%u=%.1f/%llu", k, static_cast<double>(dt) * msPerTick,
+                          static_cast<unsigned long long>(dc));
+            line += buf;
+        }
+        for (int s = 0; s < 2; ++s)
+            for (int a = 0; a < 8; ++a)
+            {
+                const uint64_t v = t->siteTicks[s][a].load(std::memory_order_relaxed);
+                const uint64_t dv = v - s_prevSite[ti][s][a];
+                s_prevSite[ti][s][a] = v;
+                if (dv != 0u)
+                {
+                    std::snprintf(buf, sizeof(buf), " k%us%d=%.1f", s ? 24u : 2u, a, static_cast<double>(dv) * msPerTick);
+                    line += buf;
+                }
+            }
+        if (events == 0u)
+            continue;
+        std::snprintf(buf, sizeof(buf), " ovhEstMs=%.1f", static_cast<double>(events) * s_nsPerSpan / 1e6);
+        line += buf;
+        out += line;
+    }
+    uint64_t pairs[6] = {};
+    atv2Vu1PairCounters(pairs);
+    const uint64_t vu[4] = {g_vu1Runs.load(std::memory_order_relaxed), g_vu1Cycles.load(std::memory_order_relaxed),
+                            g_vu1HostTicks.load(std::memory_order_relaxed), g_vu1BudgetHits.load(std::memory_order_relaxed)};
+    const uint64_t dPairs = pairs[0] - s_lastPairs[0], dNative = pairs[1] - s_lastPairs[1];
+    static uint64_t s_lastRealCycles = 0u, s_lastResumes = 0u, s_lastCnt[5] = {};
+    const uint64_t realCycles = __atomic_load_n(&g_vu1CycleTotal, __ATOMIC_RELAXED);
+    const uint64_t resumes = g_vu1Resumes.load(std::memory_order_relaxed);
+    std::snprintf(buf, sizeof(buf),
+                  "\nvu1: runs=%llu cycles=%llu resumes=%llu hostMs=%.1f pairs=%llu nativePairs=%llu native%%=%.1f "
+                  "rebuilds=%llu steppedRuns=%llu genericRuns=%llu genericPairs=%llu",
+                  static_cast<unsigned long long>(vu[0] - s_lastVu[0]),
+                  static_cast<unsigned long long>(realCycles - s_lastRealCycles),
+                  static_cast<unsigned long long>(resumes - s_lastResumes),
+                  static_cast<double>(vu[2] - s_lastVu[2]) * msPerTick,
+                  static_cast<unsigned long long>(dPairs), static_cast<unsigned long long>(dNative),
+                  dPairs ? 100.0 * static_cast<double>(dNative) / static_cast<double>(dPairs) : 0.0,
+                  static_cast<unsigned long long>(pairs[2] - s_lastPairs[2]),
+                  static_cast<unsigned long long>(pairs[3] - s_lastPairs[3]),
+                  static_cast<unsigned long long>(pairs[4] - s_lastPairs[4]),
+                  static_cast<unsigned long long>(pairs[5] - s_lastPairs[5]));
+    out += buf;
+    const uint64_t interp = g_interpEntries.load(std::memory_order_relaxed);
+    std::snprintf(buf, sizeof(buf), "\nmisc: gsqHigh=%llu interp=%llu ipuCalls=%llu ipuOk=%llu overflowThreads=%u",
+                  static_cast<unsigned long long>(g_gsQueueHigh.exchange(0u, std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(interp - s_lastInterp),
+                  static_cast<unsigned long long>(g_ipuCalls.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_ipuOk.load(std::memory_order_relaxed)),
+                  g_overflowThreads.load(std::memory_order_relaxed));
+    out += buf;
+    s_lastRealCycles = realCycles;
+    s_lastResumes = resumes;
+    {
+        const uint64_t cnt[5] = {g_cmds.load(std::memory_order_relaxed), g_prims.load(std::memory_order_relaxed),
+                                 g_gifPackets.load(std::memory_order_relaxed), g_draws.load(std::memory_order_relaxed),
+                                 g_culled.load(std::memory_order_relaxed)};
+        std::snprintf(buf, sizeof(buf),
+                      "\ncfg12: iop_pace=%d debugHist=%d bands=%d pipeline=%d queueMax=%d census=%d"
+                      "\ncnt12: cmds=%llu prims=%llu gifPackets=%llu draws=%llu culled=%llu",
+                      g_atv2DiagConfig.iopPace, g_atv2DiagConfig.gsDebugHistory, g_atv2DiagConfig.gsBands,
+                      g_atv2DiagConfig.gsBandPipeline, g_atv2DiagConfig.gsQueueMax, g_atv2DiagConfig.instrCensus,
+                      static_cast<unsigned long long>(cnt[0] - s_lastCnt[0]),
+                      static_cast<unsigned long long>(cnt[1] - s_lastCnt[1]),
+                      static_cast<unsigned long long>(cnt[2] - s_lastCnt[2]),
+                      static_cast<unsigned long long>(cnt[3] - s_lastCnt[3]),
+                      static_cast<unsigned long long>(cnt[4] - s_lastCnt[4]));
+        out += buf;
+        for (int i = 0; i < 5; ++i)
+            s_lastCnt[i] = cnt[i];
+    }
+    std::string up;
+    for (uint32_t i = 0u; i < 64u; ++i)
+    {
+        const uint64_t n = g_upN[i].load(std::memory_order_relaxed), b = g_upBytes[i].load(std::memory_order_relaxed),
+                       z = g_upNz[i].load(std::memory_order_relaxed);
+        if (n != s_upPrev[0][i])
+        {
+            std::snprintf(buf, sizeof(buf), " psm%02x=%llu/%llu/%llu", i,
+                          static_cast<unsigned long long>(n - s_upPrev[0][i]),
+                          static_cast<unsigned long long>(b - s_upPrev[1][i]),
+                          static_cast<unsigned long long>(z - s_upPrev[2][i]));
+            up += buf;
+        }
+        s_upPrev[0][i] = n;
+        s_upPrev[1][i] = b;
+        s_upPrev[2][i] = z;
+    }
+    if (!up.empty())
+        out += "\nup: chunks/bytes/nonzero" + up;
+    atv2HostLog(out);
+    s_last = now;
+    s_lastPresents = s_presents;
+    s_lastVsync = vsyncTick;
+    s_lastFlips = flips;
+    s_lastInterp = interp;
+    for (int i = 0; i < 4; ++i)
+        s_lastVu[i] = vu[i];
+    for (int i = 0; i < 6; ++i)
+        s_lastPairs[i] = pairs[i];
+}
+#else
 bool g_atvTimelineOn = std::getenv("ATV_TIMELINE") != nullptr;
+#endif
 namespace
 {
     struct TimelineEvent
@@ -107,6 +540,10 @@ namespace
 
 void atvTimelineRecord(uint16_t kind, uint8_t phase, uint16_t arg)
 {
+#if defined(__SWITCH__)
+    atv2prof::record(kind, phase, arg);
+    return;
+#endif
     const TimelineConfig &c = timelineConfig();
     if (!c.on || s_timelineDumped.load(std::memory_order_relaxed))
         return;
@@ -596,11 +1033,21 @@ namespace
                                      ReadbackCommand, PresentCommand>;
 
         // ATV_GS_QUEUE_MAX: commands the GIF thread may queue ahead of the raster worker.
-        inline static const size_t kMaxQueued = []
+        // deko12: function-local static (the class static could initialise before the
+        // Switch ini load); on Switch the ini key gs_queue_max wins.
+        static size_t maxQueued()
         {
-            const char *env = std::getenv("ATV_GS_QUEUE_MAX");
-            return env ? static_cast<size_t>(std::clamp<long>(std::strtol(env, nullptr, 10), 1024, 1 << 20)) : 16384u;
-        }();
+            static const size_t v = []
+            {
+#if defined(__SWITCH__)
+                return atv2PerfQueueMax();
+#else
+                const char *env = std::getenv("ATV_GS_QUEUE_MAX");
+                return env ? static_cast<size_t>(std::clamp<long>(std::strtol(env, nullptr, 10), 1024, 1 << 20)) : 16384u;
+#endif
+            }();
+            return v;
+        }
         // Commands are handed to the worker in groups: one queue lock and at
         // most one wake per group instead of per triangle or register write.
         static constexpr size_t kStageBatch = 64u;
@@ -649,13 +1096,16 @@ namespace
                 return;
             }
             std::unique_lock<std::mutex> lock(m_mutex);
-            if (m_queue.size() >= kMaxQueued)
+            if (m_queue.size() >= maxQueued())
             {
                 TimelineSpan full(23u);
                 m_changed.wait(lock, [&]
-                               { return m_queue.size() < kMaxQueued; });
+                               { return m_queue.size() < maxQueued(); });
             }
             appendStagedLocked(extra);
+#if defined(__SWITCH__)
+            atv2InstrNoteGsQueue(m_queue.size());
+#endif
         }
 
         // ATV_GS_QUEUE_STATS=1: every ~5 s, how long producers waited for a
@@ -683,12 +1133,12 @@ namespace
                 ++m_statContended;
                 m_statLockNs += statNowNs() - t0;
             }
-            if (m_queue.size() >= kMaxQueued)
+            if (m_queue.size() >= maxQueued())
             {
                 const uint64_t t1 = statNowNs();
                 TimelineSpan full(23u);
                 m_changed.wait(lock, [&]
-                               { return m_queue.size() < kMaxQueued; });
+                               { return m_queue.size() < maxQueued(); });
                 ++m_statFull;
                 m_statFullNs += statNowNs() - t1;
             }
@@ -837,6 +1287,9 @@ namespace
         void workerLoop()
         {
             ThreadNaming::SetCurrentThreadName("GsRaster");
+#if defined(__SWITCH__)
+            atv2PerfThreadNote("raster");
+#endif
             static const bool s_profileWorker = std::getenv("ATV_HOST_PROFILE_GS") != nullptr;
             bool profilerStarted = false;
             std::vector<Command> batch;
@@ -879,6 +1332,9 @@ namespace
                 // ATV_GS_NO_SUBMIT_MANY=1: one Submit (and lock) per primitive.
                 static const bool s_noSubmitMany = std::getenv("ATV_GS_NO_SUBMIT_MANY") != nullptr;
                 TimelineSpan busy(30u, static_cast<uint16_t>(std::min<size_t>(batch.size(), 0xFFFFu)));
+#if defined(__SWITCH__)
+                atv2prof::bump(atv2prof::g_cmds, batch.size());
+#endif
                 for (size_t i = 0; i < batch.size();)
                 {
                     if ((m_cpu || m_gpu) && !s_noSubmitMany && std::holds_alternative<GSPrimitiveBatch>(batch[i]))
@@ -891,6 +1347,9 @@ namespace
                                 break;
                             primitives.push_back(primitive);
                         }
+#if defined(__SWITCH__)
+                        atv2prof::bump(atv2prof::g_prims, primitives.size());
+#endif
                         if (m_cpu)
                             m_cpu->SubmitMany(primitives.data(), primitives.size());
                         else
@@ -1077,6 +1536,9 @@ namespace
                 q.queue.pop_front();
                 havePacket = true;
             }
+#if defined(__SWITCH__)
+            atv2prof::bump(atv2prof::g_gifPackets, 1u);
+#endif
             if (asyncGifIsReadbackMarker(packet))
                 asyncGifRunReadbackMarker(packet);
             else
@@ -1088,6 +1550,9 @@ namespace
     void asyncGifThreadMain(AsyncGifQueue *q)
     {
         ThreadNaming::SetCurrentThreadName("GifParse");
+#if defined(__SWITCH__)
+        atv2PerfThreadNote("gif");
+#endif
         // ATV_HOST_PROFILE_GIF=1 samples this thread (ATV1 made it opt-in too).
         if (std::getenv("ATV_HOST_PROFILE_GIF") != nullptr)
             atvStartHostProfilerForThisThread();
@@ -1125,7 +1590,17 @@ namespace
             auto *q = new AsyncGifQueue();
             q->gs = gs;
             s_asyncGif.store(q, std::memory_order_release);
+#if defined(__SWITCH__)
+            // devkitA64 newlib's pthread_detach is a stub that returns ENOSYS,
+            // so std::thread::detach() always throws std::system_error ->
+            // terminate -> abort -> libnx __appExit, which closes the NWindow
+            // and unmounts sdmc (devoptab_list[3] = NULL) under live threads.
+            // Keep the thread object alive for the process lifetime instead.
+            new std::thread(asyncGifThreadMain, q);
+            atv2HostLog("gs: async GIF thread started (kept, not detached)");
+#else
             std::thread(asyncGifThreadMain, q).detach();
+#endif
             std::fprintf(stderr, "[gs] async GIF thread enabled\n"); });
         AsyncGifQueue *q = s_asyncGif.load(std::memory_order_acquire);
         return (q && q->gs == gs) ? q : nullptr;
@@ -1225,7 +1700,14 @@ namespace
                                   : std::strcmp(site, "privReg") == 0                    ? 4u
                                                                                          : 0u;
         TimelineSpan drain(24u, siteCode);
-        std::lock_guard<std::mutex> process(q->processMutex);
+        // deko12: k25 = processMutex wait (mostly raster backpressure in mutex
+        // costume), k26 = inline parse under the lock. k24 stays the total.
+        std::unique_lock<std::mutex> process(q->processMutex, std::defer_lock);
+        {
+            TimelineSpan lockWait(25u, siteCode);
+            process.lock();
+        }
+        TimelineSpan inlineParse(26u, siteCode);
         const auto t1 = s_stats ? std::chrono::steady_clock::now() : t0;
         const uint32_t pendingLocked = q->pending.load(std::memory_order_acquire);
         t_gsGifDirect = true;
@@ -3057,7 +3539,16 @@ void GS::vertexKick(bool drawing)
         const bool triangle = batch.state.prim.type == GS_PRIM_TRIANGLE ||
                               batch.state.prim.type == GS_PRIM_TRISTRIP || batch.state.prim.type == GS_PRIM_TRIFAN;
         if (s_noCull || !triangle || !gsTriangleDrawsNothing(batch))
+        {
+#if defined(__SWITCH__)
+            atv2prof::bump(atv2prof::g_draws, 1u);
+#endif
             m_backend->Submit(batch);
+        }
+#if defined(__SWITCH__)
+        else
+            atv2prof::bump(atv2prof::g_culled, 1u);
+#endif
         recordDrawDebugEventUnlocked(needed);
     }
 

@@ -1297,7 +1297,13 @@ struct VU1Native
     // Four lanes of a VF or ACC ready entry set to one cycle (merged blocks).
     static __forceinline void setReady4(uint64_t *slots, uint64_t value)
     {
+#if defined(__AVX2__)
         _mm256_storeu_si256(reinterpret_cast<__m256i *>(slots), _mm256_set1_epi64x(static_cast<long long>(value)));
+#else
+        // ATV2 spike (Switch/aarch64): scalar equivalent of the broadcast store.
+        for (int lane = 0; lane < 4; ++lane)
+            slots[lane] = value;
+#endif
     }
     // endCycle for merged blocks, which keep the cycle in a local `cyc`:
     // m_cycle is stored on every increment (helpers read it), never reloaded
@@ -1668,6 +1674,11 @@ struct VU1Native
         uint64_t hits[kSlots]{};
         uint64_t total = 0;
         uint32_t used = 0;
+        // ATV2 spike (GCC): explicit constructors work around GCC rejecting
+        // aggregate use of this nested type's default member initializers
+        // from inside the still-incomplete enclosing class (MSVC accepts it).
+        CountTable() = default;
+        explicit CountTable(const char *tableName) : name(tableName) {}
     };
     static __declspec(noinline) void count(CountTable &table, uint64_t key, uint64_t n = 1u)
     {

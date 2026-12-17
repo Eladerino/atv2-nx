@@ -121,9 +121,16 @@ extern "C"
 #endif
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+
+#include "ipu_intra.h" // deko12 stateless intra decoder (non-FFmpeg builds)
+#if defined(__SWITCH__)
+#include "../../../../switch/atv2_instr.h"
+#endif
 
 // Software IDEC for texture streams: the IPU bitstream is rewritten as an MPEG-2 intra
 // picture (ported from the ATV1 runtime), decoded with FFmpeg, then colour-converted and laid
@@ -806,8 +813,33 @@ bool ps2IpuDecodeTextureRgb16(const uint8_t *src, size_t srcSize, uint32_t width
 {
     if (!src || !dst || width == 0u || height == 0u || (width & 15u) != 0u || (height & 15u) != 0u)
         return false;
+#if PS2X_HAS_FFMPEG
     std::vector<uint8_t> m2v;
     if (!ipu_idec::convertIpuToM2v(src, srcSize, width, height, m2v))
         return false;
     return ipu_idec::decodeM2vToMacroblockRgb16(m2v, width, height, dst);
+#else
+    // deko12: extracted sibling intra core on the original stream (the
+    // rewriter is only needed to feed FFmpeg). Copy-on-success, so a
+    // failure leaves dst exactly as deko11 left it.
+    uint8_t flag = 0xFFu;
+#if defined(__SWITCH__)
+    static std::atomic<uint64_t> s_calls{0u};
+    const uint64_t call = s_calls.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    const uint32_t nzBefore = call <= 16u ? atv2InstrNonzeroBytes(dst, static_cast<size_t>(width) * height * 2u) : 0u;
+#endif
+    const bool ok = decodeIpuIntraRgb16(src, srcSize, width, height, dst, &flag);
+#if defined(__SWITCH__)
+    if (call <= 16u)
+    {
+        char buf[192];
+        std::snprintf(buf, sizeof(buf), "ipu12: call %llu flag=%u %ux%u size=%zu ok=%d dstNz=%u->%u t=%llu",
+                      static_cast<unsigned long long>(call), flag, width, height, srcSize, ok ? 1 : 0, nzBefore,
+                      atv2InstrNonzeroBytes(dst, static_cast<size_t>(width) * height * 2u),
+                      static_cast<unsigned long long>(atv2InstrMs()));
+        atv2InstrLog(buf);
+    }
+#endif
+    return ok;
+#endif
 }

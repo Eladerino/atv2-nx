@@ -7,6 +7,9 @@
 #ifdef _DEBUG
 #include "ps2_log.h"
 #endif
+#if defined(__SWITCH__)
+#include "../switch/atv2_diag.h"
+#endif
 
 #include <iostream>
 #include <string>
@@ -109,6 +112,10 @@ namespace
                                    }
                                    catch (const std::system_error &e)
                                    {
+#if defined(__SWITCH__)
+                                       atv2HostLog(std::string("[host] terminate: std::system_error code=") +
+                                                   std::to_string(e.code().value()) + " " + e.what());
+#endif
                                        std::cerr << "[terminate] std::system_error code=" << e.code().value()
                                                  << " category=" << e.code().category().name()
                                                  << " message=" << e.what() << std::endl;
@@ -116,13 +123,26 @@ namespace
                                    catch (const std::exception &e)
                                    {
                                        std::cerr << "[terminate] std::exception: " << e.what() << std::endl;
+#if defined(__SWITCH__)
+                                       atv2HostLog(std::string("[host] terminate: std::exception: ") + e.what());
+#endif
                                    }
                                    catch (...)
                                    {
                                        std::cerr << "[terminate] non-std exception" << std::endl;
                                    }
                                }
-                               std::abort(); });
+#if defined(__SWITCH__)
+                               // abort() on libnx runs __appExit (NWindow close,
+                               // fsdev unmount, service exits) while every other
+                               // thread keeps running. Break on this thread
+                               // instead, so the erpt names the real cause.
+                               atv2HostLog("[host] terminate: unhandled exception, breaking on this thread");
+                               diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_ShouldNotHappen));
+#else
+                               std::abort();
+#endif
+                           });
     }
 
     std::string normalizeGameId(const std::string &folderName)
@@ -196,6 +216,12 @@ namespace
     }
 }
 
+#if defined(__SWITCH__)
+// Switch: switch/switch_main.cpp owns the real entry point (SD payload
+// verification, log redirection, 64 MiB entry stack). It calls this main
+// as ps2x_real_main with a synthesized argv.
+#define main ps2x_real_main
+#endif
 int main(int argc, char *argv[])
 {
 #if defined(__ANDROID__)
@@ -257,17 +283,29 @@ int main(int argc, char *argv[])
             },
             &debugPanel);
 #endif
+#if defined(__SWITCH__)
+        atv2Stage("main: initialize begin");
+#endif
         if (!runtime.initialize(windowTitle.c_str()))
         {
             std::cerr << "Failed to initialize PS2 runtime" << std::endl;
             return 1;
         }
+#if defined(__SWITCH__)
+        atv2Stage("main: initialize done");
+#endif
 
+#if defined(__SWITCH__)
+        atv2Stage("main: loadELF begin");
+#endif
         if (!runtime.loadELF(filePathStr))
         {
             std::cerr << "Failed to load ELF file: " << filePathStr << std::endl;
             return 1;
         }
+#if defined(__SWITCH__)
+        atv2Stage("main: loadELF done");
+#endif
 
         if (!cdImagePath.empty())
         {
@@ -285,6 +323,9 @@ int main(int argc, char *argv[])
             PS2Runtime::setIoPaths(ioPaths);
         }
 
+#if defined(__SWITCH__)
+        atv2Stage("main: run begin");
+#endif
         runtime.run();
 
 #ifdef _DEBUG
@@ -292,6 +333,9 @@ int main(int argc, char *argv[])
 #endif
         std::cout.flush();
         std::cerr.flush();
+#if defined(__SWITCH__)
+        atv2HostLog("[host] exit path: _Exit(0) after run()");
+#endif
         std::_Exit(0);
     }
     catch (const std::exception &e)
@@ -305,5 +349,12 @@ int main(int argc, char *argv[])
 
     std::cout.flush();
     std::cerr.flush();
+#if defined(__SWITCH__)
+    atv2HostLog("[host] exit path: _Exit(1) from main catch");
+#endif
     std::_Exit(1);
 }
+
+#if defined(__SWITCH__)
+#undef main
+#endif

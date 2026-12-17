@@ -860,7 +860,7 @@
                     fastAdvanceTo(entry + issueAt[0]);
                 const auto step = [&](uint32_t i, const auto &execute) {
                     const DecodedInstructionPair &decoded = pairs[i];
-                    const uint64_t t0 = split ? __rdtsc() : 0u;
+                    const uint64_t t0 = split ? atv2HostTicks() : 0u;
                     if (!dense && !eventMode)
                     {
                         fastAdvanceTo(entry + schedule.issue[i]);
@@ -869,11 +869,11 @@
                         recordVerifyPair(m_state, m_cycle, decoded.upperUsage, decoded.lowerUsage);
                     if (g_vuMacOnlyFlags && flagReads[i] != 0u)
                         applyPendingMac(m_state.mac, m_cycle);
-                    const uint64_t t1 = split ? __rdtsc() : 0u;
+                    const uint64_t t1 = split ? atv2HostTicks() : 0u;
                     execute(decoded);
                     if (split)
                     {
-                        const uint64_t t2 = __rdtsc();
+                        const uint64_t t2 = atv2HostTicks();
                         s_splitWait += t1 - t0;
                         s_splitExec[i] += t2 - t1;
                         s_splitT2 = t2;
@@ -902,7 +902,7 @@
                     else
                         endTranslatedCycle();
                     if (split)
-                        s_splitEnd += __rdtsc() - s_splitT2;
+                        s_splitEnd += atv2HostTicks() - s_splitT2;
                     if (leaving)
                     {
                         applyScheduleWrites(block, schedule, entry, i + 1u);
@@ -1348,7 +1348,7 @@
                 if (found && m_cycle + found->total <= budgetEnd)
                 {
                     const bool timed = s_nativeStats && block->nativeCandidate != 0u;
-                    const uint64_t startTicks = timed ? __rdtsc() : 0u;
+                    const uint64_t startTicks = timed ? atv2HostTicks() : 0u;
                     const uint64_t startCycle = m_cycle;
                     const uint64_t startCommits = g_vuCommitPasses;
                     const ReplayEnd end = replay(*block, *found);
@@ -1358,7 +1358,7 @@
                         // comparable between ATV_VU_NO_NATIVE=1 and default runs.
                         static uint64_t s_ticks = 0, s_calls = 0, s_nativeCalls = 0, s_cycles = 0, s_commits = 0,
                                         s_dense = 0;
-                        s_ticks += __rdtsc() - startTicks;
+                        s_ticks += atv2HostTicks() - startTicks;
                         s_cycles += m_cycle - startCycle;
                         s_commits += g_vuCommitPasses - startCommits;
                         s_dense += found->total == block->length ? 1u : 0u;

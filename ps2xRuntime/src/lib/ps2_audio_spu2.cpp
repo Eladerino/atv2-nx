@@ -9,6 +9,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#if defined(__SWITCH__)
+void atvTimelineRecord(uint16_t kind, uint8_t phase, uint16_t arg); // deko12 k54
+#endif
 
 namespace
 {
@@ -90,6 +93,9 @@ namespace
 
     void streamCallback(void *buffer, unsigned int frames)
     {
+#if defined(__SWITCH__)
+        atvTimelineRecord(54u, 0u, 0u); // deko12: uninstrumented in deko11
+#endif
         auto *samples = static_cast<int16_t *>(buffer);
         if (g_stretcher)
             g_stretcher->process(samples, frames, [](int16_t *pcm, uint32_t count)
@@ -100,6 +106,9 @@ namespace
         else
             std::memset(samples, 0, static_cast<size_t>(frames) * 2u * sizeof(int16_t));
         g_dump.write(samples, frames);
+#if defined(__SWITCH__)
+        atvTimelineRecord(54u, 1u, 0u);
+#endif
     }
 }
 

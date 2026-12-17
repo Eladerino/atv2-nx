@@ -741,7 +741,13 @@ namespace GSTexReplace
             if (g_workerStarted)
                 return;
             g_workerStarted = true;
+#if defined(__SWITCH__)
+            // std::thread::detach() always throws on this target (newlib
+            // pthread_detach returns ENOSYS); keep the thread object alive.
+            new std::thread(workerMain);
+#else
             std::thread(workerMain).detach();
+#endif
         }
 
         void logStats()

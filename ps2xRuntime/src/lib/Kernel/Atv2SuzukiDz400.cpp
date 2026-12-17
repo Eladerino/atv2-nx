@@ -19,6 +19,10 @@
 
 #include "raylib.h" // CompressData / DecompressData (raw DEFLATE)
 
+#if defined(__SWITCH__)
+#include "../../../switch/atv2_diag.h"
+#endif
+
 namespace
 {
 #include "Atv2SuzukiDz400Logo.inc"
@@ -351,7 +355,16 @@ bool atv2BuildSuzukiDz400Files(const std::function<bool(const std::string &, std
 {
     auto fail = [](const char *what)
     {
+#if defined(__SWITCH__)
+        // TRIAGE7: this runs on the EE thread inside the overlay
+        // install; a direct stdio write there is the TRIAGE5 class.
+        // Route through the deferred host log instead.
+        char buf[256];
+        std::snprintf(buf, sizeof(buf), "[ATV2:DZ400] %s; the Suzuki DZ400 stays out of the menus", what);
+        atv2HostLog(buf);
+#else
         std::fprintf(stderr, "[ATV2:DZ400] %s; the Suzuki DZ400 stays out of the menus\n", what);
+#endif
         return false;
     };
     std::vector<uint8_t> disc;

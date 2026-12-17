@@ -8,6 +8,9 @@
 #include "runtime/gs/ps2_gs_memory.h"
 #include "ps2_log.h"
 #include "ThreadNaming.h"
+#if defined(__SWITCH__)
+#include "../../../switch/atv2_instr.h"
+#endif
 #include <atomic>
 #include <algorithm>
 #include <bit>
@@ -1337,6 +1340,9 @@ GSCpuBackend::GSCpuBackend()
     // band 0 on the raster worker as before.
     const char *pipeline = std::getenv("ATV_GS_BAND_PIPELINE");
     m_bandPipeline = pipeline == nullptr || pipeline[0] != '0';
+#if defined(__SWITCH__)
+    m_bandPipeline = atv2PerfBandPipeline(); // deko12 ini, default on
+#endif
     // ATV2 default 16384 primitives a batch (was 4096): a race batch of one object's small triangles
     // covers few band rows, so the slowest band decides; bigger batches spread over more rows
     // (sum of the slowest band per batch ~5.0 -> ~4.2 s per 10 s).
@@ -1346,11 +1352,17 @@ GSCpuBackend::GSCpuBackend()
     if (const char *batch = std::getenv("ATV_GS_BATCH_SIZE"))
         m_bandBatchLimit = static_cast<size_t>(std::clamp<long>(std::strtol(batch, nullptr, 10), 16, 65536));
     const char *bands = std::getenv("ATV_GS_BANDS");
-    const long requested = bands ? std::strtol(bands, nullptr, 10)
-                                 : std::clamp<long>(static_cast<long>(std::thread::hardware_concurrency() / 2u), 1, 12);
+    long requested = bands ? std::strtol(bands, nullptr, 10)
+                           : std::clamp<long>(static_cast<long>(std::thread::hardware_concurrency() / 2u), 1, 12);
+#if defined(__SWITCH__)
+    requested = atv2PerfGsBands(); // deko12 ini 1..3, default 1 = deko11 effective
+#endif
     // The opt-in TBP census keeps an unsynchronized map in DrawTriangle.
     if (requested > 1 && std::getenv("ATV_TRACE_TBP_CENSUS") == nullptr)
         m_bandCount = static_cast<uint32_t>(std::min<long>(requested, 16));
+#if defined(__SWITCH__)
+    atv2InstrNoteBands(m_bandCount, std::thread::hardware_concurrency());
+#endif
 }
 
 void GSCpuBackend::StartBandThreads()
@@ -1379,6 +1391,9 @@ GSCpuBackend::~GSCpuBackend()
 void GSCpuBackend::BandWorker(uint32_t band)
 {
     ThreadNaming::SetCurrentThreadName("GsBand" + std::to_string(band));
+#if defined(__SWITCH__)
+    atv2PerfThreadNote("band");
+#endif
     t_bandIndex = band;
     t_bandCount = m_bandCount;
     t_bandCache = m_bandPipeline ? m_bandCaches[band].get() : band == 0u ? nullptr : m_bandCaches[band - 1u].get();
@@ -4096,6 +4111,32 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
                         unsigned(shadeR), unsigned(shadeG), unsigned(shadeB), unsigned(shadeA),
                         unsigned(color.r), unsigned(color.g), unsigned(color.b), unsigned(color.a), z);
                 }
+#if defined(__SWITCH__)
+                // deko11 instrument: race-loaded ground (250,400) and sky (320,40) pixel probe,
+                // bounded; `out` is before fog (applied below).
+                if (((x == 250 && y == 400) || (x == 320 && y == 40)) && atv2PerfCensus() &&
+                    atv2InstrProbeArmed(x == 250, terrainTexture))
+                {
+                    char pbuf[512];
+                    const int probeFog = clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2 + 0.5f));
+                    std::snprintf(pbuf, sizeof(pbuf),
+                                  "probe: %s terrainTbp=%d tbp=0x%x tbw=%u psm=0x%x tcc=%u tfx=%u abe=%u fge=%d "
+                                  "tme=%u fst=%u iip=%u tw=%u th=%u texa=(%u,%u,%u) test=%llx alpha=%llx "
+                                  "fogF=%d fogcol=(%u,%u,%u) texel=%08x shade=(%u,%u,%u,%u) out=(%u,%u,%u,%u) z=%.0f t=%llu",
+                                  x == 250 ? "ground" : "sky", terrainTexture ? 1 : 0, unsigned(tex.tbp0),
+                                  unsigned(tex.tbw), unsigned(tex.psm), unsigned(tex.tcc), unsigned(tex.tfx),
+                                  unsigned(state.prim.abe), fogOn ? 1 : 0, unsigned(state.prim.tme),
+                                  unsigned(state.prim.fst), unsigned(state.prim.iip), unsigned(state.textureWidth),
+                                  unsigned(state.textureHeight), unsigned(state.texa.ta0), state.texa.aem ? 1u : 0u,
+                                  unsigned(state.texa.ta1), static_cast<unsigned long long>(ctx.test),
+                                  static_cast<unsigned long long>(ctx.alpha), probeFog, unsigned(state.fogR),
+                                  unsigned(state.fogG), unsigned(state.fogB), texel, unsigned(shadeR),
+                                  unsigned(shadeG), unsigned(shadeB), unsigned(shadeA), unsigned(color.r),
+                                  unsigned(color.g), unsigned(color.b), unsigned(color.a), static_cast<double>(z),
+                                  static_cast<unsigned long long>(atv2InstrMs()));
+                    atv2InstrLog(pbuf);
+                }
+#endif
 
                 r = color.r;
                 g = color.g;
@@ -4366,6 +4407,10 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
         }
     }
 
+#if defined(__SWITCH__)
+    if (atv2PerfCensus())
+        atv2InstrNoteUpload(dpsm, dbp, data, sizeBytes); // deko11 upload census, deko12 ini-gated
+#endif
     // Column and row of copiedPixels in the transfer rectangle.
     uint32_t column = m_transferState.copiedPixels % rrw;
     uint32_t row = m_transferState.copiedPixels / rrw;

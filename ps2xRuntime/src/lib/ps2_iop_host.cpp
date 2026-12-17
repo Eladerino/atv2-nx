@@ -14,6 +14,10 @@
 #include <limits>
 #include <utility>
 
+#if defined(__SWITCH__)
+#include "../../switch/atv2_hostfile.h" // TRIAGE8: raw-FS host-file reads
+#endif
+
 namespace ps2_iso9660
 {
     bool materializeHostFile(const std::string &ps2Path, std::filesystem::path &hostPathOut);
@@ -86,17 +90,35 @@ PS2IopHostAdapter::PS2IopHostAdapter(PS2Runtime &runtime)
 {
 }
 
+// TRIAGE5: on Switch, host-file closes flush but never close the
+// stream (stdio close hazard on the threads these services run on,
+// TRIAGE4); the stream is deliberately leaked.
+// TRIAGE8: on Switch there is no stream at all -- host files are
+// served by positional raw-FS reads (see openHostFile), so the
+// helper and its call sites are compiled out.
+#if !defined(__SWITCH__)
+static void atv2IopCloseStream(std::FILE *stream)
+{
+    if (stream)
+    {
+        atv2IopCloseStream(stream);
+    }
+}
+#endif
+
 PS2IopHostAdapter::~PS2IopHostAdapter()
 {
     std::lock_guard<std::mutex> lock(m_hostFileMutex);
+#if !defined(__SWITCH__)
     for (auto &[handle, file] : m_hostFiles)
     {
         (void)handle;
         if (file.stream)
         {
-            std::fclose(file.stream);
+            atv2IopCloseStream(file.stream);
         }
     }
+#endif
     m_hostFiles.clear();
 }
 
@@ -299,6 +321,48 @@ uint64_t PS2IopHostAdapter::openHostFile(std::string_view path)
     }
 
     std::filesystem::path hostPath{std::string(path)};
+#if defined(__SWITCH__)
+    // TRIAGE8: this service runs in EE context (SIF RPC dispatch)
+    // and IOP boot precedes the guest's first find-disc call, so
+    // its fopen/fseek/fread were pre-hook EE-thread stdio. The
+    // service is read-only: existence and size come from the raw
+    // FS service, and reads are positional readRange calls against
+    // the stored path. No FILE* is opened here any more.
+    uint64_t size = 0;
+    if (!atv2hostfile::fileSize(hostPath.string(), size))
+    {
+        std::error_code relEc;
+        std::filesystem::path relative;
+        const std::filesystem::path cdRoot = PS2Runtime::getIoPaths().cdRoot;
+        if (!cdRoot.empty())
+        {
+            relative = std::filesystem::relative(hostPath, cdRoot, relEc);
+        }
+        std::filesystem::path cached;
+        const std::string relativeGeneric = relative.generic_string();
+        const bool relativeOk = !relEc && !relativeGeneric.empty() &&
+                                relativeGeneric.find("..") == std::string::npos;
+        const std::string lookupPath = relativeOk ? relativeGeneric : hostPath.filename().string();
+        if (ps2_iso9660::materializeHostFile(lookupPath, cached) ||
+            (!relativeOk && ps2_iso9660::materializeHostFile(hostPath.filename().string(), cached)))
+        {
+            hostPath = cached;
+        }
+        if (!atv2hostfile::fileSize(hostPath.string(), size))
+        {
+            return 0u;
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(m_hostFileMutex);
+    uint64_t handle = m_nextHostFileHandle++;
+    if (handle == 0u)
+    {
+        handle = m_nextHostFileHandle++;
+    }
+    m_hostFiles.emplace(handle, HostFile{hostPath.string(), size});
+    return handle;
+#else
 #if defined(_WIN32)
     std::FILE *stream = ::_wfopen(hostPath.c_str(), L"rb");
 #else
@@ -338,7 +402,7 @@ uint64_t PS2IopHostAdapter::openHostFile(std::string_view path)
     const uint64_t size = std::filesystem::file_size(hostPath, error);
     if (error)
     {
-        std::fclose(stream);
+        atv2IopCloseStream(stream);
         return 0u;
     }
 
@@ -350,6 +414,7 @@ uint64_t PS2IopHostAdapter::openHostFile(std::string_view path)
     }
     m_hostFiles.emplace(handle, HostFile{stream, size});
     return handle;
+#endif
 }
 
 bool PS2IopHostAdapter::hostFileSize(uint64_t handle, uint64_t &size) const
@@ -357,7 +422,11 @@ bool PS2IopHostAdapter::hostFileSize(uint64_t handle, uint64_t &size) const
     size = 0u;
     std::lock_guard<std::mutex> lock(m_hostFileMutex);
     const auto it = m_hostFiles.find(handle);
+#if defined(__SWITCH__)
+    if (it == m_hostFiles.end() || it->second.path.empty())
+#else
     if (it == m_hostFiles.end() || !it->second.stream)
+#endif
     {
         return false;
     }
@@ -379,6 +448,25 @@ bool PS2IopHostAdapter::readHostFile(uint64_t handle,
 
     std::lock_guard<std::mutex> lock(m_hostFileMutex);
     const auto it = m_hostFiles.find(handle);
+#if defined(__SWITCH__)
+    if (it == m_hostFiles.end() || it->second.path.empty())
+    {
+        return false;
+    }
+
+    // TRIAGE8: positional raw-FS read. readRange returns the bytes
+    // actually read (short at EOF, like fread) or -1 on a service
+    // failure (the ferror case below).
+    const long long got = size == 0u
+                              ? 0
+                              : atv2hostfile::readRange(it->second.path, offset, destination, size);
+    if (got < 0)
+    {
+        return false;
+    }
+    bytesRead = static_cast<size_t>(got);
+    return true;
+#else
     if (it == m_hostFiles.end() || !it->second.stream)
     {
         return false;
@@ -404,10 +492,18 @@ bool PS2IopHostAdapter::readHostFile(uint64_t handle,
         return false;
     }
     return true;
+#endif
 }
 
 void PS2IopHostAdapter::closeHostFile(uint64_t handle)
 {
+#if defined(__SWITCH__)
+    // TRIAGE8: nothing to close -- reads were positional FS-service
+    // calls against a per-path process-lifetime handle owned by
+    // atv2hostfile::readRange.
+    std::lock_guard<std::mutex> lock(m_hostFileMutex);
+    m_hostFiles.erase(handle);
+#else
     std::FILE *stream = nullptr;
     {
         std::lock_guard<std::mutex> lock(m_hostFileMutex);
@@ -421,8 +517,9 @@ void PS2IopHostAdapter::closeHostFile(uint64_t handle)
     }
     if (stream)
     {
-        std::fclose(stream);
+        atv2IopCloseStream(stream);
     }
+#endif
 }
 
 int32_t PS2IopHostAdapter::memoryCard(const ps2x::iop::MemoryCardRequest &request)

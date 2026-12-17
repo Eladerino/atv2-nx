@@ -16,6 +16,17 @@
 #include <unordered_set>
 #include <utility>
 
+#if defined(__SWITCH__)
+// deko11 instrument (TRIAGE12): span recorder in ps2xRuntime gs/gs_frontend.cpp.
+void atvTimelineRecord(uint16_t kind, uint8_t phase, uint16_t arg);
+int atv2PerfIopPace();           // deko12: 0 wall, 1 sleep, 2 guest
+uint64_t atv2PerfGuestVsync();
+void atv2PerfThreadNote(const char *role);
+#define ATV2_IOP_SPAN(kind, phase) atvTimelineRecord((kind), (phase), 0u)
+#else
+#define ATV2_IOP_SPAN(kind, phase) ((void)0)
+#endif
+
 namespace ps2x::iop
 {
     namespace
@@ -123,6 +134,7 @@ namespace ps2x::iop::detail
                     return result; // the reply reaches the EE on a later call, in order
 
                 ++m_syncCalls;
+                ATV2_IOP_SPAN(7u, 0u); // EE waits for a synchronous sound RPC
                 const auto waitStart = std::chrono::steady_clock::now();
                 if (!m_done.wait_for(lock, kSyncCallTimeout, [&]
                                      { return job->done || m_stop; }) ||
@@ -134,6 +146,7 @@ namespace ps2x::iop::detail
                     m_host.log(LogLevel::Error, out.str());
                     return {};
                 }
+                ATV2_IOP_SPAN(7u, 1u);
                 m_syncWaitNs += static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count());
                 writeFinishedNowaitRepliesLocked();
@@ -230,6 +243,17 @@ namespace ps2x::iop::detail
                 using Clock = std::chrono::steady_clock;
                 const auto start = Clock::now();
                 const bool stats = envFlag("ATV2_IOP_SOUND_STATS", false);
+#if defined(__SWITCH__)
+                const int pace = atv2PerfIopPace();
+                const uint64_t vsync0 = atv2PerfGuestVsync();
+                const uint64_t paced0 = m_pacedCycles;
+                atv2PerfThreadNote("iop");
+#else
+                const int pace = 0;
+                const uint64_t vsync0 = 0, paced0 = 0;
+                (void)vsync0;
+                (void)paced0;
+#endif
                 auto nextStats = start + std::chrono::seconds(10);
                 uint64_t busyNs = 0u;
                 uint64_t calls = 0u;
@@ -249,7 +273,9 @@ namespace ps2x::iop::detail
                         m_jobs.pop_front();
                         lock.unlock();
                         const auto busyStart = Clock::now();
+                        ATV2_IOP_SPAN(50u, 0u);
                         runJob(*job);
+                        ATV2_IOP_SPAN(50u, 1u);
                         busyNs += static_cast<uint64_t>(
                             std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - busyStart).count());
                         ++calls;
@@ -260,17 +286,33 @@ namespace ps2x::iop::detail
                     }
 
                     uint64_t target = hostCycles() - m_droppedCycles;
-                    if (target > m_pacedCycles + kMaxLagCycles)
+#if defined(__SWITCH__)
+                    if (pace == 2)
+                    {
+                        // deko12 guest pace: cap by vsync guest time + 100 ms headroom.
+                        // Jobs always run immediately above, regardless of the cap.
+                        const uint64_t vs = atv2PerfGuestVsync();
+                        const uint64_t guest = paced0 + (vs > vsync0 ? (vs - vsync0) * (kIopClockHz / 60u) : 0u) +
+                                               kIopClockHz / 10u;
+                        target = std::min(target, guest);
+                    }
+#endif
+                    if (pace != 2 && target > m_pacedCycles + kMaxLagCycles)
                     {
                         m_droppedCycles += target - m_pacedCycles - kSliceCycles;
+                        ATV2_IOP_SPAN(53u, 2u); // deko11: one dropped-lag event (count only)
                         target = m_pacedCycles + kSliceCycles;
                     }
-                    if (target > m_pacedCycles)
+                    // deko12 sleep/guest: a full 1 ms slice must be due, else sleep
+                    // (deko11 wall mode has no threshold and busy-spins when caught up).
+                    if (pace == 0 ? target > m_pacedCycles : target >= m_pacedCycles + kSliceCycles)
                     {
                         const uint64_t cycles = std::min(target - m_pacedCycles, kSliceCycles);
                         lock.unlock();
                         const auto busyStart = Clock::now();
+                        ATV2_IOP_SPAN(51u, 0u);
                         m_emulator->runIopCycles(cycles);
+                        ATV2_IOP_SPAN(51u, 1u);
                         busyNs += static_cast<uint64_t>(
                             std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - busyStart).count());
                         m_pacedCycles += cycles;
@@ -278,8 +320,10 @@ namespace ps2x::iop::detail
                     }
                     else
                     {
+                        ATV2_IOP_SPAN(52u, 0u);
                         m_wake.wait_for(lock, std::chrono::milliseconds(1), [&]
                                         { return m_stop || !m_jobs.empty(); });
+                        ATV2_IOP_SPAN(52u, 1u);
                     }
 
                     if (stats && Clock::now() >= nextStats)

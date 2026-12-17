@@ -47,6 +47,13 @@ if(ANDROID)
     set(PS2X_IS_ANDROID ON)
 endif()
 
+set(PS2X_IS_SWITCH OFF)
+
+if((CMAKE_C_COMPILER MATCHES "aarch64-none-elf") OR
+   (CMAKE_CXX_COMPILER MATCHES "aarch64-none-elf"))
+    set(PS2X_IS_SWITCH ON)
+endif()
+
 option(PS2X_VITA_CREATE_PACKAGE "Create Vita eboot/vpk targets" ON)
 set(PS2X_VITA_APP_NAME "PS2 Retro X" CACHE STRING "Display name for the Vita bubble")
 set(PS2X_VITA_TITLEID "RANJ00001" CACHE STRING "9-character Vita title id")
@@ -75,15 +82,23 @@ else()
         set(PLATFORM "Android" CACHE STRING "" FORCE)
     endif()
 
-    FetchContent_Declare(
-        raylib
-        GIT_REPOSITORY "https://github.com/raysan5/raylib.git"
-        GIT_TAG "5.5" # we will migrate to 4.2.0 later, trust me it will be better
-        GIT_PROGRESS TRUE
-    )
-    FetchContent_MakeAvailable(raylib)
+    if(PS2X_IS_SWITCH)
+        # Switch (Gate 1 spike): do not fetch or build raylib; the stub host
+        # backend header in switch/ declares the raylib surface the runtime
+        # uses, and switch/raylib_stub.cpp implements it as no-ops.
+        add_library(raylib INTERFACE)
+        target_include_directories(raylib INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/switch")
+    else()
+        FetchContent_Declare(
+            raylib
+            GIT_REPOSITORY "https://github.com/raysan5/raylib.git"
+            GIT_TAG "5.5" # we will migrate to 4.2.0 later, trust me it will be better
+            GIT_PROGRESS TRUE
+        )
+        FetchContent_MakeAvailable(raylib)
+    endif()
 
-    if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_ANDROID)
+    if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_ANDROID AND NOT PS2X_IS_SWITCH)
         FetchContent_Declare(
             imgui
             GIT_REPOSITORY https://github.com/ocornut/imgui.git
@@ -398,6 +413,24 @@ add_library(ps2_runtime STATIC
     src/lib/games_database.cpp
 )
 
+if(PS2X_IS_SWITCH)
+    # Switch: gs_gpu_backend.cpp is Windows/D3D11-only; replace it with the
+    # stub backend (gsCreateGpuBackend -> nullptr, CPU GS only) and add the
+    # no-op raylib implementations.
+    get_target_property(PS2X_RUNTIME_SOURCES ps2_runtime SOURCES)
+    list(REMOVE_ITEM PS2X_RUNTIME_SOURCES src/lib/gs/gs_gpu_backend.cpp)
+    set_target_properties(ps2_runtime PROPERTIES SOURCES "${PS2X_RUNTIME_SOURCES}")
+    target_sources(ps2_runtime PRIVATE
+        switch/gs_gpu_backend_stub.cpp
+        switch/raylib_sdl.cpp
+    )
+    # Host layer (raylib_sdl.cpp) links SDL2 from the portlibs and zlib
+    # (raw-DEFLATE CompressData/DecompressData).
+    target_link_libraries(ps2_runtime PUBLIC SDL2 EGL glapi drm_nouveau deko3d)
+    target_link_libraries(ps2_runtime PRIVATE z)
+    target_include_directories(ps2_runtime PRIVATE "$ENV{DEVKITPRO}/portlibs/switch/include")
+endif()
+
 if(PS2X_ENABLE_RUNTIME_LOGS)
     target_compile_definitions(ps2_runtime PUBLIC
         PS2_RUNTIME_LOGS=1
@@ -466,8 +499,32 @@ endif()
 
 target_sources(ps2EntryRunner PRIVATE
     src/lib/scus_97211_overrides.cpp
-    src/lib/atv2_network_hle.cpp
 )
+
+if(PS2X_IS_SWITCH)
+    # Switch: network HLE off for Gate 1; atv2_network_hle.cpp is
+    # Winsock-based. The stub keeps registerAtv2NetworkHle() callable.
+    target_sources(ps2EntryRunner PRIVATE switch/atv2_network_stub.cpp)
+    # Switch host entry point: verifies the SD payload, redirects logging,
+    # and runs the runtime's main (renamed ps2x_real_main) on a dedicated
+    # 64 MiB-stack thread.
+    target_sources(ps2EntryRunner PRIVATE switch/switch_main.cpp)
+    target_include_directories(ps2EntryRunner PRIVATE "$ENV{DEVKITPRO}/portlibs/switch/include")
+    # Gate 4 lesson: GCC's debug-info passes blow up on the largest
+    # generated functions (one unity batch took 1 h 50 m at -O2 -g and
+    # finished in 465 s at -g0). Compile the generated runner with -g0
+    # from the start.
+    target_compile_options(ps2EntryRunner PRIVATE -g0)
+    # Upstream defines g_raceLoadStarted in both ps2_runtime.cpp and
+    # gs_frontend.cpp and relies on MSVC /FORCE:MULTIPLE; mirror that here.
+    target_link_options(ps2EntryRunner PRIVATE "-Wl,--allow-multiple-definition")
+    # Gate 4: the real generated function table and function bodies come
+    # from src/runner/register_functions.cpp + the generated runner TUs
+    # (globbed into ps2EntryRunner above). The Gate 1 spike stub
+    # (switch/generated_table_stub.cpp) is removed and deleted.
+else()
+    target_sources(ps2EntryRunner PRIVATE src/lib/atv2_network_hle.cpp)
+endif()
 
 # Uses Winsock (windows.h), which conflicts with raylib from the runner PCH.
 set_source_files_properties(src/lib/atv2_network_hle.cpp PROPERTIES
@@ -525,7 +582,7 @@ target_link_libraries(ps2EntryRunner
     ps2_runtime
 )
 
-if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
+if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID AND NOT PS2X_IS_SWITCH)
     target_sources(ps2EntryRunner PRIVATE
         src/lib/ps2_debug_panel.cpp
     )
@@ -570,6 +627,15 @@ endif()
 if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
     EnableFastReleaseMode(ps2_runtime)
     EnableFastReleaseMode(ps2EntryRunner)
+    if(PS2X_IS_SWITCH)
+        # Gate 4 (Switch only): upstream's own PC build disables whole-program
+        # optimization (_CL_=/GL- in tools/setup/build_atv2.py). The slim-LTO
+        # (-fno-fat-lto-objects) link of the full generated runner does not
+        # complete on the LOQ (lto1 OOM-killed at -j6; serial link killed by
+        # session teardown). Match upstream: no IPO for the Switch targets.
+        set_property(TARGET ps2_runtime PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE FALSE)
+        set_property(TARGET ps2EntryRunner PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE FALSE)
+    endif()
 
     if(WIN32 AND NOT PS2X_SHOW_WINDOWS_CONSOLE)
         if(MSVC)

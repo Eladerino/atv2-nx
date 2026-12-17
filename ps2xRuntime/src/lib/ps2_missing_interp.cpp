@@ -9,6 +9,9 @@
 
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
+#if defined(__SWITCH__)
+#include "../../switch/atv2_instr.h"
+#endif
 
 #include <cmath>
 #include <cstdint>
@@ -422,6 +425,9 @@ bool ps2InterpCanHandle(uint32_t address)
 
 void ps2InterpretGuest(PS2Runtime *runtime, uint8_t *rdram, R5900Context *ctx)
 {
+#if defined(__SWITCH__)
+    atv2InstrNoteInterpEntry(); // deko11: missing-function interpreter entries
+#endif
     logOnce("enter", ctx->pc, ctx->pc, static_cast<uint32_t>(_mm_extract_epi32(ctx->r[31], 0)));
     Interp interp{runtime, rdram, ctx};
     interp.run();

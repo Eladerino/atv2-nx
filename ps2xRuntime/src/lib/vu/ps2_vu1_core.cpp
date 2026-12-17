@@ -19,6 +19,23 @@
 #else
 #include <x86intrin.h>
 #endif
+
+// TRIAGE11: sse2neon __rdtsc reads cntvct_el0, which Horizon does not
+// expose to userland (deko9 trapped there timing the first VU1 MSCAL).
+// libnx armGetSystemTick reads cntpct_el0. Diagnostic timing only:
+// noteVu1Run self-calibrates against steady_clock, other counters
+// change tick scale, not behaviour. Desktop unchanged.
+#if defined(__SWITCH__)
+#include <switch/arm/counter.h>
+#endif
+static inline uint64_t atv2HostTicks()
+{
+#if defined(__SWITCH__)
+    return armGetSystemTick();
+#else
+    return __rdtsc();
+#endif
+}
 #include <filesystem>
 #include <limits>
 #include <memory>
@@ -43,7 +60,7 @@ namespace
         QueryThreadCycleTime(GetCurrentThread(), &cycles);
         return cycles;
 #else
-        return __rdtsc();
+        return atv2HostTicks();
 #endif
     }
 }
@@ -487,9 +504,17 @@ namespace
     // ready[b] = cycle for each set bit b of lanes.
     inline void vuSetReadyLanes(uint64_t *ready, uint8_t lanes, uint64_t cycle)
     {
+#if defined(__AVX2__)
         const __m256i mask = _mm256_load_si256(reinterpret_cast<const __m256i *>(kBitLaneMasks64.lanes[lanes & 0xFu]));
         _mm256_maskstore_epi64(reinterpret_cast<long long *>(ready), mask,
                                _mm256_set1_epi64x(static_cast<long long>(cycle)));
+#else
+        // ATV2 spike (Switch/aarch64): scalar equivalent of the masked store
+        // above — ready[b] = cycle for each set bit b of lanes.
+        for (uint32_t bit = 0u; bit < 4u; ++bit)
+            if ((lanes & (1u << bit)) != 0u)
+                ready[bit] = cycle;
+#endif
     }
 
     // Four-lane vuNormalizeOperand, on the magnitude bits: below the smallest
@@ -3104,3 +3129,17 @@ int ps2Vu1BuildNativeBlocks(const char *wordsPath)
 {
     return VU1Native::buildFromWords(wordsPath);
 }
+
+#if defined(__SWITCH__)
+#include "../../../switch/atv2_instr.h"
+// deko11 instrument (gs_frontend.cpp window dump): VU1 pair counters, read relaxed.
+void atv2Vu1PairCounters(uint64_t out[6])
+{
+    out[0] = __atomic_load_n(&g_vu1PairTotal, __ATOMIC_RELAXED);
+    out[1] = __atomic_load_n(&g_vu1NativePairs, __ATOMIC_RELAXED);
+    out[2] = __atomic_load_n(&g_vu1DecodeRebuilds, __ATOMIC_RELAXED);
+    out[3] = __atomic_load_n(&g_vu1RunsStepped, __ATOMIC_RELAXED);
+    out[4] = __atomic_load_n(&g_vu1RunsGeneric, __ATOMIC_RELAXED);
+    out[5] = __atomic_load_n(&g_vu1GenericPairs, __ATOMIC_RELAXED);
+}
+#endif

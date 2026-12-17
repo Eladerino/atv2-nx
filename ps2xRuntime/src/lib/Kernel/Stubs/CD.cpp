@@ -6,6 +6,9 @@
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
+#if defined(__SWITCH__)
+#include <sstream> // TRIAGE8: iso9660 diagnostics are formatted for atv2HostLog
+#endif
 
 namespace ps2_iso9660
 {
@@ -290,9 +293,22 @@ namespace ps2_iso9660
             hits.emplace(key, std::make_pair(lbn, sizeBytes));
             if (logCount < 32u)
             {
+#if defined(__SWITCH__)
+                // TRIAGE8: no std::cerr on the EE thread (EE-stdio
+                // class, TRIAGE4-8); the line goes through the
+                // deferred host log, which is raw-FS since TRIAGE8.
+                {
+                    std::ostringstream oss;
+                    oss << "[iso9660] " << ps2Path
+                        << " -> lbn=0x" << std::hex << lbn
+                        << " size=0x" << sizeBytes << std::dec;
+                    atv2HostLog(oss.str());
+                }
+#else
                 std::cerr << "[iso9660] " << ps2Path
                           << " -> lbn=0x" << std::hex << lbn
                           << " size=0x" << sizeBytes << std::dec << std::endl;
+#endif
                 ++logCount;
             }
             return true;
@@ -301,7 +317,15 @@ namespace ps2_iso9660
         misses.insert(key);
         if (logCount < 32u)
         {
+#if defined(__SWITCH__)
+            {
+                std::ostringstream oss;
+                oss << "[iso9660] miss: " << ps2Path;
+                atv2HostLog(oss.str());
+            }
+#else
             std::cerr << "[iso9660] miss: " << ps2Path << std::endl;
+#endif
             ++logCount;
         }
         return false;
@@ -327,6 +351,64 @@ namespace ps2_iso9660
         }
 
         std::filesystem::path cachePath = cacheRoot / relative;
+#if defined(__SWITCH__)
+        // TRIAGE8: the whole extract runs on the raw FS service
+        // (atv2_hostfile.h). TRIAGE5 left this as a leaked
+        // std::ofstream (never closed); its open/write/flush were
+        // the largest remaining EE-thread stdio writer in the CD
+        // neighbourhood and TRIAGE7 S5's first-named suspect for
+        // the poisoning behind the deko6 log-drain death. The
+        // directory walk, the existing-size check and the chunked
+        // write are FS-service calls now; the data source
+        // (readHostRange) has been raw-FS since TRIAGE7.
+        if (!atv2hostfile::createDirectories(cachePath.parent_path().string()))
+        {
+            return false;
+        }
+        uint64_t existing = 0;
+        if (atv2hostfile::fileSize(cachePath.string(), existing) &&
+            existing == static_cast<uint64_t>(sizeBytes))
+        {
+            hostPathOut = cachePath;
+            return true;
+        }
+        atv2hostfile::FileWriter out;
+        if (!out.open(cachePath.string()))
+        {
+            return false;
+        }
+        uint64_t remaining = sizeBytes;
+        uint64_t offset = static_cast<uint64_t>(lbn) * kIsoSectorSize;
+        std::vector<uint8_t> chunk(static_cast<size_t>(std::min<uint64_t>(remaining == 0 ? 0 : remaining, 1024u * 1024u)));
+        while (remaining > 0)
+        {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(remaining, chunk.size()));
+            if (!readHostRange(getCdImagePath(), offset, chunk.data(), n))
+            {
+                return false;
+            }
+            if (!out.write(chunk.data(), n))
+            {
+                return false;
+            }
+            offset += n;
+            remaining -= n;
+        }
+        if (!out.finish())
+        {
+            return false;
+        }
+        hostPathOut = cachePath;
+        static uint32_t extractLogs = 0;
+        if (extractLogs < 16u)
+        {
+            std::ostringstream oss;
+            oss << "[iso9660] extracted " << ps2Path << " -> " << cachePath.string();
+            atv2HostLog(oss.str());
+            ++extractLogs;
+        }
+        return true;
+#else
         std::error_code ec;
         std::filesystem::create_directories(cachePath.parent_path(), ec);
         if (std::filesystem::is_regular_file(cachePath, ec) && !ec)
@@ -373,6 +455,7 @@ namespace ps2_iso9660
             ++extractLogs;
         }
         return true;
+#endif
     }
 }
 
@@ -627,6 +710,25 @@ namespace ps2_stubs
     // past the end of the image.
     bool registerCdOverlayFile(const std::string &ps2Path, const std::filesystem::path &hostPath, uint32_t baseLbn)
     {
+#if defined(__SWITCH__)
+        // TRIAGE9: file_size here is the same _stat_r dispatch
+        // that killed deko7 in tryGetCdImageTotalSectors.
+        // TRIAGE7 left this one in place "deliberately", reasoning
+        // that a path-based stat resolves through the device NAME
+        // table rather than a handle's devoptab -- the deko7 arm
+        // refuted that: the stat dispatches through
+        // devoptab_list[3] like every fsdev op, and the slot is
+        // null once EE stdio traffic has run. The overlay install
+        // calls this on the EE thread for every file. Size via
+        // the raw FS service on Switch.
+        uint64_t sizeBytes = 0;
+        const bool sizeOk = atv2hostfile::fileSize(hostPath.string(), sizeBytes);
+        const std::string key = cdPathKey(ps2Path);
+        if (!sizeOk || key.empty() || sizeBytes > 0xFFFFFFFFu)
+        {
+            return false;
+        }
+#else
         std::error_code ec;
         const uint64_t sizeBytes = std::filesystem::file_size(hostPath, ec);
         const std::string key = cdPathKey(ps2Path);
@@ -634,6 +736,7 @@ namespace ps2_stubs
         {
             return false;
         }
+#endif
 
         CdFileEntry entry;
         entry.hostPath = hostPath;

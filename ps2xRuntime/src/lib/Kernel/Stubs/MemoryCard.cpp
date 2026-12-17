@@ -367,13 +367,29 @@ namespace ps2_stubs
             g_mcCommandPending = true;
         }
 
+        // TRIAGE5: on Switch a guest memory-card close flushes but
+        // never closes the host FILE (EE-thread stdio close hazard,
+        // TRIAGE4); the FILE is deliberately leaked. Returns the
+        // fflush result, mirroring the fclose result the callers check.
+#if defined(__SWITCH__)
+        int atv2McCloseFile(FILE *file)
+        {
+            return file ? std::fflush(file) : 0;
+        }
+#else
+        int atv2McCloseFile(FILE *file)
+        {
+            return file ? std::fclose(file) : 0;
+        }
+#endif
+
         void closeMcFilesLocked()
         {
             for (auto &[fd, openFile] : g_mcFiles)
             {
                 if (openFile.file)
                 {
-                    std::fclose(openFile.file);
+                    atv2McCloseFile(openFile.file);
                     openFile.file = nullptr;
                 }
             }
@@ -388,7 +404,7 @@ namespace ps2_stubs
                 {
                     if (it->second.file)
                     {
-                        std::fclose(it->second.file);
+                        atv2McCloseFile(it->second.file);
                     }
                     it = g_mcFiles.erase(it);
                 }
@@ -570,7 +586,7 @@ namespace ps2_stubs
             auto it = g_mcFiles.find(fd);
             if (it != g_mcFiles.end())
             {
-                if (!it->second.file || std::fclose(it->second.file) == 0)
+                if (!it->second.file || atv2McCloseFile(it->second.file) == 0)
                 {
                     result = kMcResultSucceed;
                 }
@@ -1032,7 +1048,7 @@ namespace ps2_stubs
                             result = allocateMcFdLocked(file, port, hostPath);
                             if (result < 0)
                             {
-                                std::fclose(file);
+                                atv2McCloseFile(file);
                             }
                         }
                     }

@@ -782,7 +782,12 @@ namespace ps2_stubs
             if (it != g_file_map.end())
             {
                 FILE *fp = it->second;
+#if defined(__SWITCH__)
+                // TRIAGE5: flush + leak, never close (EE-thread hazard).
+                ret = fp ? std::fflush(fp) : 0;
+#else
                 ret = ::fclose(fp);
+#endif
                 g_file_map.erase(it);
             }
             else

@@ -16,6 +16,7 @@
 
 #if defined(__SWITCH__)
 #include "../../switch/atv2_hostfile.h" // TRIAGE8: raw-FS host-file reads
+#include "../../switch/atv2_diag.h"
 #endif
 
 namespace ps2_iso9660
@@ -631,5 +632,11 @@ void PS2IopHostAdapter::log(ps2x::iop::LogLevel level, std::string_view message)
     {
         prefix = "[ps2xIOP:error]";
     }
+#if defined(__SWITCH__)
+    // Card host log (raw FS). EE callers queue in atv2HostLog and land on
+    // the next drain; do not add stdio or a second log opener here.
+    atv2HostLog(std::string(prefix) + std::string(message));
+#else
     std::cerr << prefix << ' ' << message << std::endl;
+#endif
 }

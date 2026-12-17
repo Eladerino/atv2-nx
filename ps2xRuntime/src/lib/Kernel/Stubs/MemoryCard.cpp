@@ -1,5 +1,6 @@
 #include "Common.h"
 #include "MemoryCard.h"
+// Switch: atv2_diag.h already included via Common.h -> Helpers/Support.h
 
 namespace ps2_stubs
 {
@@ -360,11 +361,86 @@ namespace ps2_stubs
             return patternPos == pattern.size();
         }
 
+
+#if defined(__SWITCH__)
+        // Correctness instrument (Dec 17, 2026): capped memory-card op
+        // log. Called only with g_mcStateMutex held, so the counters need
+        // no atomics. Lines go to the deferred queue (queue mutex only);
+        // the EE/IOP thread never touches the log channel or stdio.
+        // No paths and no save contents are logged. First 64 ops of each
+        // command are individual (so a polling command cannot hide a
+        // later Write), then a cap line and one summary per 256
+        // suppressed ops. Open result = fd or negative error;
+        // Read/Write result = bytes or negative error.
+        uint64_t g_mcInstrSeq = 0;
+        uint64_t g_mcInstrSuppressed = 0;
+        uint32_t g_mcInstrPerCmd[32] = {};
+
+        const char *atv2McCmdName(int32_t cmd)
+        {
+            switch (cmd)
+            {
+            case 0: return "Init";
+            case kMcCmdGetInfo: return "GetInfo";
+            case kMcCmdOpen: return "Open";
+            case kMcCmdClose: return "Close";
+            case kMcCmdSeek: return "Seek";
+            case kMcCmdRead: return "Read";
+            case kMcCmdWrite: return "Write";
+            case kMcCmdFlush: return "Flush";
+            case kMcCmdMkdir: return "Mkdir";
+            case kMcCmdChdir: return "Chdir";
+            case kMcCmdGetDir: return "GetDir";
+            case kMcCmdSetFileInfo: return "SetFileInfo";
+            case kMcCmdDelete: return "Delete";
+            case kMcCmdFormat: return "Format";
+            case kMcCmdUnformat: return "Unformat";
+            case kMcCmdGetEntSpace: return "GetEntSpace";
+            case kMcCmdRename: return "Rename";
+            default: return "Other";
+            }
+        }
+
+        void atv2McLogLocked(int32_t cmd, int32_t result)
+        {
+            if (!g_atv2DiagConfig.correctnessInstr)
+                return;
+            ++g_mcInstrSeq;
+            const size_t idx = (cmd >= 0 && cmd < 31) ? static_cast<size_t>(cmd) : 31u;
+            const uint32_t n = ++g_mcInstrPerCmd[idx];
+            char buf[192];
+            if (n <= 64u)
+            {
+                std::snprintf(buf, sizeof(buf),
+                              "[host] mc seq=%llu cmd=%s(%d) n=%u result=%d open=%u",
+                              static_cast<unsigned long long>(g_mcInstrSeq),
+                              atv2McCmdName(cmd), cmd, n, result,
+                              static_cast<unsigned>(g_mcFiles.size()));
+                atv2HostLogDeferred(buf);
+                return;
+            }
+            ++g_mcInstrSuppressed;
+            if (n == 65u || (g_mcInstrSuppressed % 256u) == 0u)
+            {
+                std::snprintf(buf, sizeof(buf),
+                              "[host] mc-suppressed seq=%llu suppressed=%llu last=%s(%d) n=%u result=%d open=%u",
+                              static_cast<unsigned long long>(g_mcInstrSeq),
+                              static_cast<unsigned long long>(g_mcInstrSuppressed),
+                              atv2McCmdName(cmd), cmd, n, result,
+                              static_cast<unsigned>(g_mcFiles.size()));
+                atv2HostLogDeferred(buf);
+            }
+        }
+#endif
+
         void setMcCommandResultLocked(int32_t cmd, int32_t result)
         {
             g_mcLastCmd = cmd;
             g_mcLastResult = result;
             g_mcCommandPending = true;
+#if defined(__SWITCH__)
+            atv2McLogLocked(cmd, result);
+#endif
         }
 
         // TRIAGE5: on Switch a guest memory-card close flushes but
@@ -949,6 +1025,15 @@ namespace ps2_stubs
         }
         ensureMcRootExists(0);
         ensureMcRootExists(1);
+#if defined(__SWITCH__)
+        {
+            // Init bypasses setMcCommandResultLocked; log it explicitly.
+            // This proves the stub ran and root creation was attempted,
+            // not that the directories exist on card.
+            std::lock_guard<std::mutex> lock(g_mcStateMutex);
+            atv2McLogLocked(0, 0);
+        }
+#endif
         setReturnS32(ctx, 0);
     }
 

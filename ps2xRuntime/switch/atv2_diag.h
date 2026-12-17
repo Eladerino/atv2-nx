@@ -67,6 +67,7 @@ struct Atv2DiagConfig
     int gsBandPipeline = 1;   // 1=on (upstream default), 0=off
     int gsQueueMax = 16384;   // 1024..16384
     int instrCensus = 1;      // 1=on (deko11 upload census + pixel probe), 0=off
+    int correctnessInstr = 1; // 1=on (capped MC op log + audio counters), 0=off
 };
 
 inline Atv2DiagConfig g_atv2DiagConfig{};
@@ -238,6 +239,8 @@ inline void atv2DiagLoadConfig()
         }
         else if (std::strcmp(key, "instr_census") == 0)
             g_atv2DiagConfig.instrCensus = std::strcmp(val, "off") == 0 ? 0 : 1;
+        else if (std::strcmp(key, "correctness_instr") == 0)
+            g_atv2DiagConfig.correctnessInstr = std::strcmp(val, "off") == 0 ? 0 : 1;
         // Unknown keys are ignored (safe).
     }
     std::fclose(f);
@@ -251,13 +254,14 @@ inline void atv2DiagDumpConfig()
     char buf[512];
     std::snprintf(buf, sizeof(buf),
                   "[host] config: sdl_renderer=%s entry_stack_mb=%d ee_stack_mb=%d audio=%s "
-                  "deko12 iop_pace=%s gs_debug_history=%s gs_bands=%d gs_band_pipeline=%s gs_queue_max=%d instr_census=%s",
+                  "deko12 iop_pace=%s gs_debug_history=%s gs_bands=%d gs_band_pipeline=%s gs_queue_max=%d instr_census=%s correctness_instr=%s",
                   renderer, g_atv2DiagConfig.entryStackMb, g_atv2DiagConfig.eeStackMb,
                   g_atv2DiagConfig.audio ? "on" : "off",
                   g_atv2DiagConfig.iopPace == 1 ? "sleep" : (g_atv2DiagConfig.iopPace == 2 ? "guest" : "wall"),
                   g_atv2DiagConfig.gsDebugHistory ? "on" : "off", g_atv2DiagConfig.gsBands,
                   g_atv2DiagConfig.gsBandPipeline ? "on" : "off", g_atv2DiagConfig.gsQueueMax,
-                  g_atv2DiagConfig.instrCensus ? "on" : "off");
+                  g_atv2DiagConfig.instrCensus ? "on" : "off",
+                  g_atv2DiagConfig.correctnessInstr ? "on" : "off");
     atv2HostLog(buf);
 }
 
